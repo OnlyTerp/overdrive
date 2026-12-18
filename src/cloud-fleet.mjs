@@ -1,22 +1,38 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizeRelPattern } from "./partition.mjs";
+import { parseNameStatusZ } from "./diff.mjs";
+import { fileMatchesAnyGlob, normalizeRelPattern } from "./partition.mjs";
+import {
+  defaultCloudLedgerDir as resolveDefaultCloudLedgerDir,
+  defaultConnectAnythingBin,
+  defaultDevinVmBridge,
+  defaultWorktreeRoot,
+} from "./paths.mjs";
+import { verifyLaneRegionContainment } from "./seam.mjs";
 import { CLOUD_PROVIDERS } from "./ui-contracts.mjs";
+import { unmountAllJunctions } from "./worktree.mjs";
 
 export const DEFAULT_CLAUDE_CLOUD_CAPS = Object.freeze({
   "claude-opus-5-5": 10,
   "claude-sonnet-5-5": 10,
   "fable-2": 20,
 });
-
-import {
-  defaultCloudLedgerDir as resolveDefaultCloudLedgerDir,
-  defaultConnectAnythingBin,
-  defaultDevinVmBridge,
-} from "./paths.mjs";
 
 export const DEFAULT_CONNECT_ANYTHING_BIN = defaultConnectAnythingBin();
 export const DEFAULT_DEVIN_VM_BRIDGE = defaultDevinVmBridge();
@@ -46,6 +62,17 @@ const SECRET_CHECK_PATTERNS = [
 ];
 
 const DOTENV_FILE_RE = /(?:^|[\s"'`\\/])\.env(?:\.(?:local|production|prod|development|dev|staging|test))?(?=$|[\s"'`:,])/i;
+const SENSITIVE_ATTACH_EXTS = new Set([".pem", ".key", ".p12", ".pfx"]);
+const SENSITIVE_ATTACH_NAMES = new Set([
+  "id_rsa",
+  "id_ed25519",
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  "credentials.json",
+]);
+const SENSITIVE_PATH_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".kube"]);
+const MAX_ATTACH_SCAN_BYTES = 1024 * 1024;
 
 function sanitizeKeyPart(raw) {
   return String(raw || "unknown")
@@ -63,7 +90,70 @@ function attemptRecordPath(missionSlug, laneId, provider, ledgerDir) {
   return path.join(ledgerDir, file);
 }
 
-/** Scan outbound prompt/attachments for `.env` payloads or unredacted private tokens. */
+function sha256FileLocal(filePath) {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function normalizeRelSafe(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    return normalizeRelPattern(raw);
+  } catch {
+    return raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, payload, { encoding: "utf8", flag: "wx" });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+function makeAlreadyAttemptedError(key, recordPath, existingRecord = null) {
+  let previous = existingRecord;
+  if (!previous && recordPath && existsSync(recordPath)) {
+    try {
+      previous = JSON.parse(readFileSync(recordPath, "utf8"));
+    } catch {
+      previous = { key, status: "unknown" };
+    }
+  }
+  const err = new Error(
+    `CLOUD_SPAWN_ALREADY_ATTEMPTED: "${key}" already has ledger status "${previous?.status || "reserved"}" at ${recordPath}. Never auto-retried; pass forceRetry: true to explicitly override.`,
+  );
+  err.code = "CLOUD_SPAWN_ALREADY_ATTEMPTED";
+  err.attemptKey = key;
+  err.recordPath = recordPath;
+  err.existingRecord = previous;
+  return err;
+}
+
+function buildCanonicalLedgerKeys(missionKey, missionSlug, laneId, provider, resolvedLedgerDir) {
+  const candidates = [String(missionKey)];
+  if (missionSlug && String(missionSlug) !== String(missionKey)) {
+    candidates.push(String(missionSlug));
+  }
+  const byPath = new Map();
+  for (const k of candidates) {
+    const recordPath = attemptRecordPath(k, laneId, provider, resolvedLedgerDir);
+    if (!byPath.has(recordPath)) {
+      byPath.set(recordPath, { missionKeyPart: k, recordPath, isPrimary: k === String(missionKey) });
+    } else if (k === String(missionKey)) {
+      byPath.get(recordPath).isPrimary = true;
+    }
+  }
+  return Array.from(byPath.values()).sort((a, b) => a.recordPath.localeCompare(b.recordPath));
+}
+
+/** Scan outbound prompt/attachments for `.env` payloads, sensitive filenames, or unredacted private tokens. */
 export function scanForSecrets(text, attachFiles = []) {
   const hits = [];
   const str = String(text || "");
@@ -75,9 +165,64 @@ export function scanForSecrets(text, attachFiles = []) {
     hits.push("dotenv_reference");
   }
   for (const f of Array.isArray(attachFiles) ? attachFiles : []) {
-    const base = path.basename(String(f || "")).toLowerCase();
-    if (base === ".env" || (base.startsWith(".env.") && ![".env.example", ".env.sample", ".env.template"].includes(base))) {
+    const rawPath = String(f || "").trim();
+    if (!rawPath) continue;
+    const base = path.basename(rawPath).toLowerCase();
+    const ext = path.extname(base);
+    const isDotenvFile =
+      base === ".env" || (base.startsWith(".env.") && ![".env.example", ".env.sample", ".env.template"].includes(base));
+    const isSensitiveName = SENSITIVE_ATTACH_EXTS.has(ext) || SENSITIVE_ATTACH_NAMES.has(base);
+    if (isDotenvFile) {
       hits.push(`dotenv_file:${base}`);
+    }
+    if (isSensitiveName) {
+      hits.push(`sensitive_file:${base}`);
+    }
+
+    let fd = null;
+    try {
+      fd = openSync(rawPath, "r");
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        hits.push(`attach_unreadable:${base || rawPath}`);
+      } else {
+        const toRead = Math.min(st.size, MAX_ATTACH_SCAN_BYTES);
+        if (toRead > 0) {
+          const buf = Buffer.allocUnsafe(toRead);
+          let offset = 0;
+          while (offset < toRead) {
+            const n = readSync(fd, buf, offset, toRead - offset, offset);
+            if (n <= 0) break;
+            offset += n;
+          }
+          const content = buf.subarray(0, offset).toString("utf8");
+          for (const { name, re } of SECRET_CHECK_PATTERNS) {
+            const rx = new RegExp(re.source, re.flags.replace("g", ""));
+            if (rx.test(content)) hits.push(`attach_secret:${name}`);
+          }
+          if (DOTENV_FILE_RE.test(content)) {
+            hits.push(`attach_dotenv:${base || "file"}`);
+          }
+        }
+      }
+    } catch (err) {
+      const looksSensitive =
+        isDotenvFile ||
+        isSensitiveName ||
+        rawPath
+          .replaceAll("\\", "/")
+          .toLowerCase()
+          .split("/")
+          .some((seg) => SENSITIVE_PATH_SEGMENTS.has(seg) || seg.includes("secret") || seg.includes("credential"));
+      if (err?.code !== "ENOENT" || looksSensitive) {
+        hits.push(`attach_unreadable:${base || rawPath}`);
+      }
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
     }
   }
   return Array.from(new Set(hits));
@@ -174,42 +319,72 @@ export function claimSingleAttemptKey(
   const key = `${missionSlug}:${laneId}:${provider}`;
   const now = new Date().toISOString();
 
-  let previous = null;
-  if (existsSync(recordPath)) {
+  let record;
+  if (!forceRetry) {
+    record = {
+      key,
+      missionSlug: String(missionSlug),
+      laneId: String(laneId),
+      provider: String(provider),
+      status: "reserved",
+      retryCount: 0,
+      forcedRetry: false,
+      createdAt: now,
+      updatedAt: now,
+      ...metadata,
+    };
     try {
-      previous = JSON.parse(readFileSync(recordPath, "utf8"));
-    } catch {
-      previous = { key, status: "unknown" };
-    }
-    if (!forceRetry) {
-      const err = new Error(
-        `CLOUD_SPAWN_ALREADY_ATTEMPTED: "${key}" already has ledger status "${previous?.status || "reserved"}" at ${recordPath}. Never auto-retried; pass forceRetry: true to explicitly override.`,
-      );
-      err.code = "CLOUD_SPAWN_ALREADY_ATTEMPTED";
-      err.attemptKey = key;
-      err.recordPath = recordPath;
-      err.existingRecord = previous;
+      writeFileSync(recordPath, JSON.stringify(record, null, 2), {
+        encoding: "utf8",
+        flag: "wx",
+      });
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        throw makeAlreadyAttemptedError(key, recordPath);
+      }
       throw err;
     }
+  } else {
+    const lockPath = `${recordPath}.lock`;
+    try {
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, key, at: now }), {
+        encoding: "utf8",
+        flag: "wx",
+      });
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        throw makeAlreadyAttemptedError(key, recordPath, { key, status: "force_retry_locked" });
+      }
+      throw err;
+    }
+    try {
+      let previous = null;
+      if (existsSync(recordPath)) {
+        try {
+          previous = JSON.parse(readFileSync(recordPath, "utf8"));
+        } catch {
+          previous = { key, status: "unknown" };
+        }
+      }
+      record = {
+        key,
+        missionSlug: String(missionSlug),
+        laneId: String(laneId),
+        provider: String(provider),
+        status: "reserved",
+        retryCount: previous ? Number(previous.retryCount || 0) + 1 : 0,
+        forcedRetry: Boolean(previous),
+        createdAt: previous?.createdAt || now,
+        updatedAt: now,
+        ...metadata,
+      };
+      writeJsonAtomic(recordPath, record);
+    } finally {
+      try {
+        unlinkSync(lockPath);
+      } catch {}
+    }
   }
-
-  const record = {
-    key,
-    missionSlug: String(missionSlug),
-    laneId: String(laneId),
-    provider: String(provider),
-    status: "reserved",
-    retryCount: previous ? Number(previous.retryCount || 0) + 1 : 0,
-    forcedRetry: Boolean(previous && forceRetry),
-    createdAt: previous?.createdAt || now,
-    updatedAt: now,
-    ...metadata,
-  };
-
-  writeFileSync(recordPath, JSON.stringify(record, null, 2), {
-    encoding: "utf8",
-    flag: forceRetry ? "w" : "wx",
-  });
 
   const update = (patch = {}) => {
     const next = {
@@ -218,7 +393,7 @@ export function claimSingleAttemptKey(
       key,
       updatedAt: new Date().toISOString(),
     };
-    writeFileSync(recordPath, JSON.stringify(next, null, 2), "utf8");
+    writeJsonAtomic(recordPath, next);
     Object.assign(record, next);
     return next;
   };
@@ -285,19 +460,30 @@ export function dispatchCloudWorker(
     (branchName && String(branchName).startsWith("cloud/") ? String(branchName) : `cloud/${slug}-${laneId}`);
   const baseBranch = branchName && !String(branchName).startsWith("cloud/") ? String(branchName) : "main";
 
+  const rawCommand = command !== undefined && command !== null ? String(command) : undefined;
   const basePrompt =
     String(prompt || "").trim() ||
     String(lane?.brief || "").trim() ||
     String(lane?.title || "").trim() ||
-    (provider === "devin-vm" && command ? `Execute in Devin VM: ${command}` : "");
+    (provider === "devin-vm" && rawCommand ? `Execute in Devin VM: ${rawCommand}` : "");
   if (!basePrompt) {
     throw new Error(`dispatchCloudWorker requires a non-empty prompt for lane "${laneId}".`);
   }
 
-  const secretHits = scanForSecrets(`${basePrompt}\n${command || ""}`, attachFiles);
+  const textHits = scanForSecrets(`${basePrompt}\n${rawCommand || ""}`, []);
+  const attachHits = scanForSecrets("", attachFiles);
+  const secretHits = Array.from(new Set([...textHits, ...attachHits]));
   if (secretHits.length > 0 && !allowRedact) {
     const err = new Error(
       `CLOUD_SECRET_REDACTION_BLOCKED: refusing to forward secret/dotenv material (${secretHits.join(", ")}) to cloud provider "${provider}".`,
+    );
+    err.code = "CLOUD_SECRET_REDACTION_BLOCKED";
+    err.hits = secretHits;
+    throw err;
+  }
+  if (allowRedact && attachHits.length > 0) {
+    const err = new Error(
+      `CLOUD_SECRET_REDACTION_BLOCKED: refusing to forward attached files containing secrets or sensitive filenames (${attachHits.join(", ")}) because raw attachments cannot be redacted in place.`,
     );
     err.code = "CLOUD_SECRET_REDACTION_BLOCKED";
     err.hits = secretHits;
@@ -313,6 +499,7 @@ export function dispatchCloudWorker(
   }
 
   const safePrompt = allowRedact ? redactSecrets(basePrompt) : basePrompt;
+  const safeCommand = rawCommand !== undefined ? (allowRedact ? redactSecrets(rawCommand) : rawCommand) : undefined;
   const ownershipText = lane?.ownedGlobs?.length
     ? `\n- Owned files ONLY: ${lane.ownedGlobs.join(", ")}. Never edit frozen shared contracts.`
     : "\n- Stay strictly inside your assigned ownedGlobs and never modify frozen shared contracts.";
@@ -323,28 +510,8 @@ export function dispatchCloudWorker(
     `\n- End with changed files and exact verification command output.`;
 
   const resolvedLedgerDir = path.resolve(ledgerDir || defaultCloudLedgerDir());
-  const expectedPath = attemptRecordPath(missionKey, laneId, provider, resolvedLedgerDir);
-  if (!forceRetry && existsSync(expectedPath)) {
-    const err = new Error(
-      `CLOUD_SPAWN_ALREADY_ATTEMPTED: "${missionKey}:${laneId}:${provider}" already exists at ${expectedPath}. Never auto-retried; pass forceRetry: true to explicitly override.`,
-    );
-    err.code = "CLOUD_SPAWN_ALREADY_ATTEMPTED";
-    err.recordPath = expectedPath;
-    throw err;
-  }
-
-  // Guard against duplicate claims under either missionId or mission.slug.
-  if (!forceRetry && mission?.slug && mission.slug !== missionKey) {
-    const altPath = attemptRecordPath(mission.slug, laneId, provider, resolvedLedgerDir);
-    if (existsSync(altPath)) {
-      const err = new Error(
-        `CLOUD_SPAWN_ALREADY_ATTEMPTED: "${mission.slug}:${laneId}:${provider}" already attempted at ${altPath}.`,
-      );
-      err.code = "CLOUD_SPAWN_ALREADY_ATTEMPTED";
-      err.recordPath = altPath;
-      throw err;
-    }
-  }
+  const canonicalKeys = buildCanonicalLedgerKeys(missionKey, mission?.slug, laneId, provider, resolvedLedgerDir);
+  const expectedPath = (canonicalKeys.find((k) => k.isPrimary) || canonicalKeys[0]).recordPath;
 
   const resolvedModel = model || lane?.worker?.model || (provider === "claude-cloud" ? "claude-opus-5-5" : undefined);
   const resolvedCap = provider === "claude-cloud" ? resolveClaudeCap(resolvedModel, cap) : null;
@@ -392,6 +559,13 @@ export function dispatchCloudWorker(
   }
 
   if (dryRun) {
+    if (!forceRetry) {
+      for (const entry of canonicalKeys) {
+        if (existsSync(entry.recordPath)) {
+          throw makeAlreadyAttemptedError(`${entry.missionKeyPart}:${laneId}:${provider}`, entry.recordPath);
+        }
+      }
+    }
     return {
       ok: true,
       dryRun: true,
@@ -412,17 +586,75 @@ export function dispatchCloudWorker(
     };
   }
 
-  const claim = claimSingleAttemptKey(missionKey, laneId, provider, ledgerDir, {
-    forceRetry,
-    metadata: {
-      missionSlug: slug,
-      outputBranch: targetOutputBranch,
-      baseBranch,
-      model: resolvedModel || null,
-      account: account || null,
-      cap: resolvedCap,
+  // Validate required local runner binaries BEFORE claiming any single-attempt ledger key.
+  if (!runner) {
+    if (provider === "devin-vm") {
+      if (!bridgePath || !existsSync(bridgePath)) {
+        const err = new Error(
+          bridgePath
+            ? `Devin VM bridge not found at "${bridgePath}".`
+            : "Devin VM bridge not configured (set OVERDRIVE_DEVIN_VM_BRIDGE or ~/.overdrive/config.json).",
+        );
+        err.code = "CLOUD_RUNNER_MISSING";
+        throw err;
+      }
+    } else if (useClaudeScript) {
+      if (!claudeScript || !existsSync(claudeScript)) {
+        const err = new Error(`Claude cloud script not found at "${claudeScript}".`);
+        err.code = "CLOUD_RUNNER_MISSING";
+        throw err;
+      }
+    } else {
+      if (!connectAnythingPath || !existsSync(connectAnythingPath)) {
+        const err = new Error(`Cloud runner not found at "${connectAnythingPath}".`);
+        err.code = "CLOUD_RUNNER_MISSING";
+        throw err;
+      }
+    }
+  }
+
+  // Atomically lock both missionKey and distinct mission.slug in canonical sorted order.
+  const acquiredClaims = [];
+  try {
+    for (const entry of canonicalKeys) {
+      const c = claimSingleAttemptKey(entry.missionKeyPart, laneId, provider, resolvedLedgerDir, {
+        forceRetry,
+        metadata: {
+          missionSlug: slug,
+          canonicalMissionKey: String(missionKey),
+          ...(entry.isPrimary ? {} : { aliasOf: String(missionKey) }),
+          outputBranch: targetOutputBranch,
+          baseBranch,
+          model: resolvedModel || null,
+          account: account || null,
+          cap: resolvedCap,
+        },
+      });
+      acquiredClaims.push({ ...entry, claim: c });
+    }
+  } catch (err) {
+    if (!forceRetry) {
+      for (const ac of acquiredClaims) {
+        try {
+          unlinkSync(ac.claim.recordPath);
+        } catch {}
+      }
+    }
+    throw err;
+  }
+
+  const primaryClaimEntry = acquiredClaims.find((ac) => ac.isPrimary) || acquiredClaims[0];
+  const claim = {
+    ...primaryClaimEntry.claim,
+    update(patch = {}) {
+      let primaryUpdated = null;
+      for (const ac of acquiredClaims) {
+        const updated = ac.claim.update(patch);
+        if (ac === primaryClaimEntry) primaryUpdated = updated;
+      }
+      return primaryUpdated;
     },
-  });
+  };
 
   if (provider === "devin-vm") {
     let vmSession = null;
@@ -442,8 +674,8 @@ export function dispatchCloudWorker(
       if (!sessionId) {
         throw new Error(`devin-vm vm_spawn did not return session_id: ${JSON.stringify(vmSession)}`);
       }
-      if (command) {
-        execOut = execInDevinSandbox(sessionId, command, {
+      if (safeCommand) {
+        execOut = execInDevinSandbox(sessionId, safeCommand, {
           cwd,
           bridgePath,
           runner,
@@ -528,10 +760,6 @@ export function dispatchCloudWorker(
   }
 
   const exec = typeof runner === "function" ? runner : defaultRunner;
-  if (!useClaudeScript && !runner && !existsSync(connectAnythingPath)) {
-    claim.update({ status: "failed_no_retry", error: `Cloud runner missing: ${connectAnythingPath}` });
-    throw new Error(`Cloud runner not found at "${connectAnythingPath}".`);
-  }
 
   let res;
   try {
@@ -622,11 +850,11 @@ export function dispatchCloudWorker(
 }
 
 /**
- * Poll a running cloud worker job (claude-cloud.ps1 status or connect-anything job).
+ * Poll a running cloud worker job (claude-cloud.ps1 status, devin-vm bridge, or connect-anything job).
  */
 export function pollCloudJob(
   jobRef,
-  { runner, scriptPath, connectAnythingPath = DEFAULT_CONNECT_ANYTHING_BIN, timeoutMs = 60_000 } = {},
+  { runner, scriptPath, bridgePath, connectAnythingPath, timeoutMs = 60_000 } = {},
 ) {
   const ref = typeof jobRef === "string" ? { jobId: jobRef } : { ...(jobRef || {}) };
   const provider = ref.provider || (ref.triggerId || ref.trigger_id ? "claude-cloud" : "connect-anything");
@@ -674,11 +902,82 @@ export function pollCloudJob(
     };
   }
 
+  if (provider === "devin-vm") {
+    const targetSessionId = sessionId || jobId;
+    if (ref.vmArchived === true) {
+      return {
+        ok: true,
+        provider: "devin-vm",
+        status: "done",
+        sessionId: targetSessionId,
+        vmArchived: true,
+        url: ref.url || null,
+        raw: ref,
+      };
+    }
+    if (!targetSessionId) {
+      throw new Error("pollCloudJob for devin-vm requires sessionId.");
+    }
+    const devinBridge = bridgePath || scriptPath || ref.scriptPath || defaultDevinVmBridge();
+    if (!runner && (!devinBridge || !existsSync(devinBridge))) {
+      return {
+        ok: false,
+        provider: "devin-vm",
+        status: "failed",
+        sessionId: targetSessionId,
+        error: devinBridge
+          ? `Devin VM bridge not found at "${devinBridge}".`
+          : "Devin VM bridge not configured (set OVERDRIVE_DEVIN_VM_BRIDGE or ~/.overdrive/config.json).",
+        raw: null,
+      };
+    }
+    const res = exec(
+      process.execPath,
+      [devinBridge || "devin-vm", "call", "vm_status", "--json", JSON.stringify({ session_id: targetSessionId })],
+      {
+        shell: false,
+        windowsHide: true,
+        encoding: "utf8",
+        timeout: timeoutMs,
+      },
+    );
+    const exitCode = res?.status ?? res?.exitCode ?? (res?.error ? 1 : 0);
+    const parsed = parseJsonSafe(res?.stdout);
+    if (res?.error || exitCode !== 0 || parsed?.status === "error") {
+      return {
+        ok: false,
+        provider: "devin-vm",
+        status: "failed",
+        sessionId: targetSessionId,
+        error: parsed?.error || res?.error?.message || String(res?.stderr || res?.stdout || "").trim(),
+        raw: parsed || String(res?.stdout || ""),
+      };
+    }
+    const matched = Array.isArray(parsed?.sessions)
+      ? parsed.sessions.find((s) => s?.session_id === targetSessionId || s?.id === targetSessionId) || parsed
+      : parsed || {};
+    const rawStatus = String(matched?.status || "").toLowerCase();
+    const isArchived = Boolean(matched?.is_archived || matched?.vmArchived || rawStatus === "archived");
+    const isFailed = ["failed", "error", "cancelled", "crashed"].includes(rawStatus);
+    const isDone = isArchived || ["completed", "succeeded", "done", "finished", "stopped", "suspended", "exit"].includes(rawStatus);
+    return {
+      ok: true,
+      provider: "devin-vm",
+      status: isFailed ? "failed" : isDone ? "done" : "running",
+      sessionId: matched?.session_id || matched?.id || targetSessionId,
+      vmArchived: isArchived,
+      url: matched?.url || ref.url || null,
+      error: matched?.error || null,
+      raw: parsed || String(res?.stdout || "").trim(),
+    };
+  }
+
   const targetId = jobId || sessionId || triggerId;
   if (!targetId) {
     throw new Error("pollCloudJob requires a jobId, triggerId, or sessionId.");
   }
-  const res = exec(process.execPath, [connectAnythingPath, "job", targetId, "--json"], {
+  const resolvedConnectAnything = connectAnythingPath || defaultConnectAnythingBin() || "connect-anything";
+  const res = exec(process.execPath, [resolvedConnectAnything, "job", targetId, "--json"], {
     shell: false,
     windowsHide: true,
     encoding: "utf8",
@@ -718,45 +1017,54 @@ export function pollCloudJob(
   };
 }
 
-function extractPatchTouchedPaths(patchText) {
-  const paths = new Set();
-  for (const line of String(patchText || "").split(/\r?\n/)) {
-    if (line.startsWith("diff --git ")) {
-      const m = line.match(/^diff --git\s+a\/(.+?)\s+b\/(.+)$/);
-      if (m) {
-        paths.add(m[1]);
-        paths.add(m[2]);
+function parseRawDiffZ(rawBuf) {
+  const text = Buffer.isBuffer(rawBuf) ? rawBuf.toString("utf8") : String(rawBuf || "");
+  if (!text) return [];
+  const tokens = text.split("\0");
+  const out = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const header = tokens[i++];
+    if (!header || !header.startsWith(":")) continue;
+    const parts = header.slice(1).trim().split(/\s+/);
+    if (parts.length < 5) continue;
+    const [oldMode, newMode, oldSha, newSha, rawStatus] = parts;
+    const code = rawStatus[0];
+    if (code === "R" || code === "C") {
+      const oldPath = normalizeRelSafe(tokens[i++] || "");
+      const newPath = normalizeRelSafe(tokens[i++] || "");
+      if (newPath) {
+        out.push({ oldMode, newMode, oldSha, newSha, rawStatus, path: newPath, oldPath: oldPath || null });
       }
-    } else if (line.startsWith("--- a/") || line.startsWith("+++ b/")) {
-      paths.add(line.slice(6).trim());
-    } else if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
-      paths.add(line.replace(/^rename (?:from|to)\s+/, "").trim());
+    } else {
+      const filePath = normalizeRelSafe(tokens[i++] || "");
+      if (filePath) {
+        out.push({ oldMode, newMode, oldSha, newSha, rawStatus, path: filePath, oldPath: null });
+      }
     }
   }
-  const normalized = [];
-  for (const raw of paths) {
-    if (!raw || raw === "/dev/null") continue;
-    try {
-      normalized.push(normalizeRelPattern(raw));
-    } catch {
-      normalized.push(raw.replaceAll("\\", "/"));
+  return out;
+}
+
+function stripCloudRefPrefix(cleanRef, remote) {
+  const prefixes = [
+    "refs/heads/",
+    `refs/remotes/${remote}/`,
+    `remotes/${remote}/`,
+    `${remote}/`,
+  ];
+  for (const prefix of prefixes) {
+    if (cleanRef.startsWith(prefix)) {
+      return cleanRef.slice(prefix.length);
     }
   }
-  return Array.from(new Set(normalized));
+  return cleanRef;
 }
 
 function assertNoSharedContractMutation(touchedFiles, contracts = [], sourceDesc = "artifact") {
   if (!Array.isArray(contracts) || contracts.length === 0) return;
-  const contractPaths = new Set(
-    contracts.map((c) => {
-      try {
-        return normalizeRelPattern(c.path);
-      } catch {
-        return String(c.path || "").replaceAll("\\", "/");
-      }
-    }),
-  );
-  const violations = touchedFiles.filter((f) => contractPaths.has(f));
+  const contractPaths = new Set(contracts.map((c) => normalizeRelSafe(c.path)).filter(Boolean));
+  const violations = touchedFiles.filter((f) => contractPaths.has(normalizeRelSafe(f)));
   if (violations.length > 0) {
     const err = new Error(
       `CONTRACT_TAMPERED: ${sourceDesc} attempts to modify frozen sharedContract(s): ${violations.join(", ")}`,
@@ -767,9 +1075,207 @@ function assertNoSharedContractMutation(touchedFiles, contracts = [], sourceDesc
   }
 }
 
+function auditStagedIngestTree({
+  stagingDir,
+  mode,
+  laneHead,
+  baseCommit,
+  mission,
+  lane,
+  sourceDesc,
+  exec,
+}) {
+  const gitOpts = { shell: false, windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };
+  const nameStatusEntries = [];
+  const rawEntries = [];
+
+  if (mode === "patch") {
+    const nsCached = exec("git", ["-C", stagingDir, "diff", "--cached", "--name-status", "-z", "-M", "HEAD"], gitOpts);
+    if ((nsCached?.status ?? 0) !== 0) {
+      throw new Error(`git diff --cached --name-status failed in staging: ${nsCached?.stderr || nsCached?.stdout}`);
+    }
+    const nsWork = exec("git", ["-C", stagingDir, "diff", "--name-status", "-z", "-M"], gitOpts);
+    if ((nsWork?.status ?? 0) !== 0) {
+      throw new Error(`git diff --name-status failed in staging: ${nsWork?.stderr || nsWork?.stdout}`);
+    }
+    const rawCached = exec("git", ["-C", stagingDir, "diff", "--cached", "--raw", "-z", "HEAD"], gitOpts);
+    if ((rawCached?.status ?? 0) !== 0) {
+      throw new Error(`git diff --cached --raw failed in staging: ${rawCached?.stderr || rawCached?.stdout}`);
+    }
+    const rawWork = exec("git", ["-C", stagingDir, "diff", "--raw", "-z"], gitOpts);
+    if ((rawWork?.status ?? 0) !== 0) {
+      throw new Error(`git diff --raw failed in staging: ${rawWork?.stderr || rawWork?.stdout}`);
+    }
+    nameStatusEntries.push(...parseNameStatusZ(nsCached?.stdout), ...parseNameStatusZ(nsWork?.stdout));
+    rawEntries.push(...parseRawDiffZ(rawCached?.stdout), ...parseRawDiffZ(rawWork?.stdout));
+  } else {
+    const nsBranch = exec("git", ["-C", stagingDir, "diff", "--name-status", "-z", "-M", laneHead, "HEAD"], gitOpts);
+    if ((nsBranch?.status ?? 0) !== 0) {
+      throw new Error(`git diff --name-status failed in staging: ${nsBranch?.stderr || nsBranch?.stdout}`);
+    }
+    const rawBranch = exec("git", ["-C", stagingDir, "diff", "--raw", "-z", laneHead, "HEAD"], gitOpts);
+    if ((rawBranch?.status ?? 0) !== 0) {
+      throw new Error(`git diff --raw failed in staging: ${rawBranch?.stderr || rawBranch?.stdout}`);
+    }
+    nameStatusEntries.push(...parseNameStatusZ(nsBranch?.stdout));
+    rawEntries.push(...parseRawDiffZ(rawBranch?.stdout));
+  }
+
+  const untrackedRes = exec("git", ["-C", stagingDir, "ls-files", "--others", "--exclude-standard", "-z"], gitOpts);
+  if ((untrackedRes?.status ?? 0) !== 0) {
+    throw new Error(`git ls-files --others failed in staging: ${untrackedRes?.stderr || untrackedRes?.stdout}`);
+  }
+  const untrackedPaths = String(untrackedRes?.stdout || "")
+    .split("\0")
+    .map((s) => normalizeRelSafe(s))
+    .filter(Boolean);
+
+  const touchedFiles = Array.from(
+    new Set([...nameStatusEntries.map((e) => e.path), ...rawEntries.map((e) => e.path), ...untrackedPaths]),
+  );
+  const allTouchedPaths = Array.from(
+    new Set([
+      ...nameStatusEntries.flatMap((e) => (e.oldPath ? [e.path, e.oldPath] : [e.path])),
+      ...rawEntries.flatMap((e) => (e.oldPath ? [e.path, e.oldPath] : [e.path])),
+      ...untrackedPaths,
+    ]),
+  );
+
+  // 1. Frozen sharedContract path and SHA-256 verification.
+  const contracts = mission?.contracts || [];
+  assertNoSharedContractMutation(allTouchedPaths, contracts, sourceDesc);
+  const tamperedContracts = [];
+  for (const c of contracts) {
+    const rel = normalizeRelSafe(c.path);
+    if (!rel) continue;
+    const full = path.join(stagingDir, rel);
+    let lst = null;
+    try {
+      lst = lstatSync(full);
+    } catch {}
+    if (!lst) {
+      tamperedContracts.push({ path: rel, reason: "missing" });
+      continue;
+    }
+    if (lst.isSymbolicLink()) {
+      tamperedContracts.push({ path: rel, reason: "symlink" });
+      continue;
+    }
+    if (c.sha256) {
+      const actual = sha256FileLocal(full);
+      if (actual !== c.sha256) {
+        tamperedContracts.push({ path: rel, expected: c.sha256, actual });
+      }
+    }
+  }
+  if (tamperedContracts.length > 0) {
+    const err = new Error(
+      `CONTRACT_TAMPERED: ${sourceDesc} altered frozen sharedContract(s): ${tamperedContracts.map((t) => t.path).join(", ")}`,
+    );
+    err.code = "CONTRACT_TAMPERED";
+    err.contracts = tamperedContracts;
+    throw err;
+  }
+
+  // 2. Reject any mode 120000 symlink creation or modification.
+  const symlinkPaths = new Set();
+  for (const entry of rawEntries) {
+    if (entry.newMode === "120000") {
+      symlinkPaths.add(entry.path);
+    }
+  }
+  for (const rel of allTouchedPaths) {
+    const full = path.join(stagingDir, rel);
+    try {
+      if (lstatSync(full).isSymbolicLink()) {
+        symlinkPaths.add(rel);
+      }
+    } catch {}
+  }
+  if (symlinkPaths.size > 0) {
+    const list = Array.from(symlinkPaths);
+    const err = new Error(`SYMLINK_FORBIDDEN: ${sourceDesc} creates or modifies mode 120000 symlink(s): ${list.join(", ")}`);
+    err.code = "SYMLINK_FORBIDDEN";
+    err.paths = list;
+    throw err;
+  }
+
+  // 3. Enforce lane ownedGlobs + ownedRegions containment.
+  const ownedGlobs = Array.isArray(lane?.ownedGlobs) ? lane.ownedGlobs : [];
+  const ownedRegions = Array.isArray(lane?.ownedRegions) ? lane.ownedRegions : [];
+  const trackedByPath = new Map(nameStatusEntries.map((e) => [e.path, e]));
+  const outOfScopeFiles = [];
+  const regionViolations = [];
+
+  for (const touched of allTouchedPaths) {
+    if (fileMatchesAnyGlob(touched, ownedGlobs)) continue;
+    const fileRegions = ownedRegions.filter((r) => normalizeRelSafe(r.path) === touched);
+    if (fileRegions.length === 0) {
+      outOfScopeFiles.push(touched);
+      continue;
+    }
+
+    const trackedEntry = trackedByPath.get(touched);
+    if (trackedEntry && (trackedEntry.status === "deleted" || trackedEntry.status === "renamed" || trackedEntry.oldPath)) {
+      outOfScopeFiles.push(touched);
+      regionViolations.push({
+        path: touched,
+        code: "REGION_OUTSIDE_EDIT",
+        error: `Cannot delete or rename shared ownedRegions file "${touched}"`,
+      });
+      continue;
+    }
+
+    const baseRes = exec("git", ["-C", stagingDir, "show", `${baseCommit}:${touched}`], gitOpts);
+    const stagedFull = path.join(stagingDir, touched);
+    if ((baseRes?.status ?? 1) !== 0 || !existsSync(stagedFull)) {
+      outOfScopeFiles.push(touched);
+      regionViolations.push({
+        path: touched,
+        code: "ANCHOR_MISSING",
+        error: `Missing base or staged file for ownedRegions "${touched}"`,
+      });
+      continue;
+    }
+
+    const stagedText = readFileSync(stagedFull, "utf8");
+    const baseText = String(baseRes.stdout || "");
+    let containment = verifyLaneRegionContainment(baseText, stagedText, fileRegions);
+    if (!containment.ok && !baseText.includes("\r\n") && stagedText.includes("\r\n")) {
+      const normalized = verifyLaneRegionContainment(baseText, stagedText.replace(/\r\n/g, "\n"), fileRegions);
+      if (normalized.ok) containment = normalized;
+    }
+    if (!containment.ok) {
+      outOfScopeFiles.push(touched);
+      regionViolations.push({
+        path: touched,
+        code: containment.code,
+        error: containment.error,
+      });
+    }
+  }
+
+  if (outOfScopeFiles.length > 0) {
+    const detail =
+      regionViolations.length > 0
+        ? regionViolations.map((rv) => `${rv.path} (${rv.error})`).join("; ")
+        : outOfScopeFiles.join(", ");
+    const err = new Error(
+      `SCOPE_VIOLATION: ${sourceDesc} touches path(s) outside lane "${lane?.id || "unknown"}" ownership: ${detail}`,
+    );
+    err.code = "SCOPE_VIOLATION";
+    err.outOfScopeFiles = outOfScopeFiles;
+    if (regionViolations.length > 0) err.regionViolations = regionViolations;
+    throw err;
+  }
+
+  return { touchedFiles, allTouchedPaths };
+}
+
 /**
  * Ingest either a SHA-256 verified `.patch` artifact OR a `cloud/*` git branch into `lane.worktreePath`
- * without altering any frozen `sharedContracts`. Records `cloud_ingested` on `store` when provided.
+ * via an isolated detached staging worktree audit. Rejects tampered frozen `sharedContracts`,
+ * mode `120000` symlinks, and out-of-scope edits before touching `lane.worktreePath`.
  */
 export function ingestCloudArtifact(
   store,
@@ -785,10 +1291,28 @@ export function ingestCloudArtifact(
   if (mission && !lane) {
     throw new Error(`Unknown lane "${laneId}" in mission "${mission.id}".`);
   }
-  const targetDir = lane?.worktreePath && existsSync(lane.worktreePath) ? lane.worktreePath : mission?.repoRoot || process.cwd();
-  const exec = typeof runner === "function" ? runner : defaultRunner;
+  if (!lane?.worktreePath || !existsSync(lane.worktreePath)) {
+    const err = new Error(
+      `WORKTREE_REQUIRED: lane "${laneId}" has no provisioned worktreePath; provision worktrees before ingesting cloud artifacts.`,
+    );
+    err.code = "WORKTREE_REQUIRED";
+    throw err;
+  }
 
-  if (patchPath !== undefined || patchText !== undefined) {
+  const targetDir = lane.worktreePath;
+  const repoRoot = mission?.repoRoot && existsSync(mission.repoRoot) ? mission.repoRoot : targetDir;
+  const exec = typeof runner === "function" ? runner : defaultRunner;
+  const isPatchMode = patchPath !== undefined || patchText !== undefined;
+  if (!isPatchMode && !branchRef) {
+    throw new Error("ingestCloudArtifact requires either patchText/patchPath with expectedSha256, or branchRef.");
+  }
+
+  let patchStr = null;
+  let actualSha256 = null;
+  let cleanRef = null;
+  let bareBranch = null;
+
+  if (isPatchMode) {
     let patchBuf;
     if (patchText !== undefined && patchText !== null) {
       patchBuf = Buffer.isBuffer(patchText) ? patchText : Buffer.from(String(patchText), "utf8");
@@ -799,7 +1323,7 @@ export function ingestCloudArtifact(
       patchBuf = readFileSync(patchPath);
     }
 
-    const actualSha256 = createHash("sha256").update(patchBuf).digest("hex");
+    actualSha256 = createHash("sha256").update(patchBuf).digest("hex");
     if (!expectedSha256 || typeof expectedSha256 !== "string") {
       const err = new Error("PATCH_SHA_MISMATCH: expectedSha256 is mandatory for patch artifact ingestion.");
       err.code = "PATCH_SHA_MISMATCH";
@@ -814,113 +1338,171 @@ export function ingestCloudArtifact(
       err.actualSha256 = actualSha256;
       throw err;
     }
-
-    const patchStr = patchBuf.toString("utf8");
-    const touchedFiles = extractPatchTouchedPaths(patchStr);
-    assertNoSharedContractMutation(touchedFiles, mission?.contracts || [], `patch "${patchPath || "inline"}"`);
-
-    const res = exec("git", ["-C", targetDir, "apply", "--whitespace=nowarn", "-"], {
-      shell: false,
-      windowsHide: true,
-      encoding: "utf8",
-      input: patchStr,
-    });
-    const exitCode = res?.status ?? res?.exitCode ?? (res?.error ? 1 : 0);
-    if (res?.error || exitCode !== 0) {
-      throw new Error(`git apply failed in "${targetDir}": ${res?.error?.message || res?.stderr || res?.stdout || `exit ${exitCode}`}`);
+    patchStr = patchBuf.toString("utf8");
+  } else {
+    const cleanRemote = String(remote || "origin").trim();
+    if (!cleanRemote || cleanRemote.startsWith("-") || /\s/.test(cleanRemote)) {
+      throw new Error(`Invalid git remote "${remote}".`);
     }
-
-    if (store?.recordEvent && mission) {
-      store.recordEvent(
-        mission.id,
-        "coordinator",
-        "cloud_ingested",
-        {
-          laneId,
-          mode: "patch",
-          patchPath: patchPath || null,
-          sha256: actualSha256,
-          touchedFiles,
-          worktreePath: targetDir,
-          status: lane?.status || "active",
-        },
-        {
-          laneId,
-          summary: `Ingested SHA-256 verified cloud patch into lane ${laneId} (${touchedFiles.length} file(s))`,
-        },
-      );
-    }
-
-    return {
-      ok: true,
-      mode: "patch",
-      missionId: mission?.id || missionId,
-      laneId,
-      sha256: actualSha256,
-      touchedFiles,
-      targetDir,
-    };
-  }
-
-  if (branchRef) {
-    const cleanRef = String(branchRef).trim();
+    cleanRef = String(branchRef).trim();
     if (!cleanRef || cleanRef.startsWith("-") || /\s/.test(cleanRef)) {
       throw new Error(`Invalid cloud branchRef "${branchRef}".`);
     }
-    const isCloudRef =
-      cleanRef.startsWith("cloud/") ||
-      cleanRef.startsWith("refs/heads/cloud/") ||
-      cleanRef.startsWith(`${remote}/cloud/`) ||
-      /^remotes\/[^/]+\/cloud\//.test(cleanRef);
-    if (!isCloudRef) {
+    bareBranch = stripCloudRefPrefix(cleanRef, cleanRemote);
+    if (!bareBranch.startsWith("cloud/") || bareBranch.length <= "cloud/".length) {
       throw new Error(`Cloud branch ingest requires a cloud/* ref; got "${branchRef}".`);
     }
+  }
 
-    // Verify if ref resolves locally; otherwise attempt git fetch from remote.
-    let resolvedRef = cleanRef;
-    if (!runner) {
-      const checkLocal = exec("git", ["-C", targetDir, "rev-parse", "--verify", cleanRef], {
-        shell: false,
-        windowsHide: true,
-        encoding: "utf8",
+  const gitOpts = { shell: false, windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };
+  const laneHeadRes = exec("git", ["-C", targetDir, "rev-parse", "HEAD"], gitOpts);
+  if ((laneHeadRes?.status ?? 1) !== 0) {
+    throw new Error(`git rev-parse HEAD failed in "${targetDir}": ${laneHeadRes?.stderr || laneHeadRes?.stdout}`);
+  }
+  const laneHead = String(laneHeadRes.stdout || "").trim();
+  const baseCommit = mission?.freezeCommit || laneHead;
+
+  const stagingBase = path.join(path.resolve(defaultWorktreeRoot()), ".ingest-staging");
+  mkdirSync(stagingBase, { recursive: true });
+  const stagingDir = path
+    .join(
+      stagingBase,
+      `${sanitizeKeyPart(mission?.slug || missionId)}-${sanitizeKeyPart(laneId)}-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`,
+    )
+    .replaceAll("\\", "/");
+
+  let stagingCreated = false;
+  try {
+    const addWtRes = exec("git", ["-C", repoRoot, "worktree", "add", "--detach", stagingDir, laneHead], gitOpts);
+    if ((addWtRes?.status ?? 1) !== 0) {
+      throw new Error(
+        `Failed to provision staging worktree at "${stagingDir}": ${addWtRes?.stderr || addWtRes?.stdout}`,
+      );
+    }
+    stagingCreated = true;
+    exec("git", ["-C", stagingDir, "config", "core.autocrlf", "false"], gitOpts);
+
+    if (isPatchMode) {
+      const applyStageRes = exec("git", ["-C", stagingDir, "apply", "--index", "--whitespace=nowarn", "-"], {
+        ...gitOpts,
+        input: patchStr,
       });
+      const applyStageCode = applyStageRes?.status ?? applyStageRes?.exitCode ?? (applyStageRes?.error ? 1 : 0);
+      if (applyStageRes?.error || applyStageCode !== 0) {
+        throw new Error(
+          `git apply failed in staging worktree: ${applyStageRes?.error?.message || applyStageRes?.stderr || applyStageRes?.stdout || `exit ${applyStageCode}`}`,
+        );
+      }
+
+      const { touchedFiles } = auditStagedIngestTree({
+        stagingDir,
+        mode: "patch",
+        laneHead,
+        baseCommit,
+        mission,
+        lane,
+        sourceDesc: `patch "${patchPath || "inline"}"`,
+        exec,
+      });
+
+      const promoteRes = exec("git", ["-C", targetDir, "apply", "--whitespace=nowarn", "-"], {
+        ...gitOpts,
+        input: patchStr,
+      });
+      const promoteCode = promoteRes?.status ?? promoteRes?.exitCode ?? (promoteRes?.error ? 1 : 0);
+      if (promoteRes?.error || promoteCode !== 0) {
+        throw new Error(
+          `git apply failed in "${targetDir}": ${promoteRes?.error?.message || promoteRes?.stderr || promoteRes?.stdout || `exit ${promoteCode}`}`,
+        );
+      }
+
+      if (store?.recordEvent && mission) {
+        store.recordEvent(
+          mission.id,
+          "coordinator",
+          "cloud_ingested",
+          {
+            laneId,
+            mode: "patch",
+            patchPath: patchPath || null,
+            sha256: actualSha256,
+            touchedFiles,
+            worktreePath: targetDir,
+            status: lane?.status || "active",
+          },
+          {
+            laneId,
+            summary: `Ingested SHA-256 verified cloud patch into lane ${laneId} (${touchedFiles.length} file(s))`,
+          },
+        );
+      }
+
+      return {
+        ok: true,
+        mode: "patch",
+        missionId: mission?.id || missionId,
+        laneId,
+        sha256: actualSha256,
+        touchedFiles,
+        targetDir,
+      };
+    }
+
+    // Branch mode inside staging worktree.
+    const cleanRemote = String(remote || "origin").trim();
+    let mergeTargetRef = cleanRef;
+    if (!runner) {
+      const checkLocal = exec("git", ["-C", stagingDir, "rev-parse", "--verify", cleanRef], gitOpts);
       if ((checkLocal?.status ?? 1) !== 0) {
-        const bareBranch = cleanRef.replace(/^refs\/heads\//, "").replace(new RegExp(`^${remote}/`), "");
-        const fetchRes = exec("git", ["-C", targetDir, "fetch", remote, bareBranch], {
-          shell: false,
-          windowsHide: true,
-          encoding: "utf8",
-        });
+        const fetchRes = exec("git", ["-C", stagingDir, "fetch", cleanRemote, bareBranch], gitOpts);
         if ((fetchRes?.status ?? 1) !== 0) {
-          throw new Error(`git fetch ${remote} ${bareBranch} failed: ${fetchRes?.stderr || fetchRes?.stdout}`);
+          throw new Error(`git fetch ${cleanRemote} ${bareBranch} failed: ${fetchRes?.stderr || fetchRes?.stdout}`);
         }
-        resolvedRef = "FETCH_HEAD";
+        mergeTargetRef = "FETCH_HEAD";
       }
     }
 
-    const base = mission?.freezeCommit || "HEAD";
-    const diffNamesRes = exec("git", ["-C", targetDir, "diff", "--name-only", `${base}..${resolvedRef}`], {
-      shell: false,
-      windowsHide: true,
-      encoding: "utf8",
-    });
-    if ((diffNamesRes?.status ?? 0) !== 0) {
-      throw new Error(`git diff --name-only failed for ${resolvedRef}: ${diffNamesRes?.stderr || diffNamesRes?.stdout}`);
-    }
-    const touchedFiles = String(diffNamesRes?.stdout || "")
-      .split(/\r?\n/)
-      .map((s) => s.trim().replaceAll("\\", "/"))
-      .filter(Boolean);
-    assertNoSharedContractMutation(touchedFiles, mission?.contracts || [], `cloud branch "${cleanRef}"`);
+    const shaRes = exec("git", ["-C", stagingDir, "rev-parse", "--verify", mergeTargetRef], gitOpts);
+    const mergeSha = (shaRes?.status ?? 1) === 0 ? String(shaRes.stdout || "").trim() : mergeTargetRef;
 
-    const mergeRes = exec("git", ["-C", targetDir, "merge", "--no-ff", "--no-edit", resolvedRef], {
-      shell: false,
-      windowsHide: true,
-      encoding: "utf8",
+    const stageMergeRes = exec(
+      "git",
+      ["-C", stagingDir, "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", mergeSha],
+      gitOpts,
+    );
+    const stageMergeCode = stageMergeRes?.status ?? stageMergeRes?.exitCode ?? (stageMergeRes?.error ? 1 : 0);
+    if (stageMergeRes?.error || stageMergeCode !== 0) {
+      exec("git", ["-C", stagingDir, "merge", "--abort"], gitOpts);
+      const err = new Error(
+        `MERGE_CONFLICT: git merge ${cleanRef} failed in staging worktree: ${stageMergeRes?.error?.message || stageMergeRes?.stderr || stageMergeRes?.stdout}`,
+      );
+      err.code = "MERGE_CONFLICT";
+      throw err;
+    }
+
+    const { touchedFiles } = auditStagedIngestTree({
+      stagingDir,
+      mode: "branch",
+      laneHead,
+      baseCommit,
+      mission,
+      lane,
+      sourceDesc: `cloud branch "${cleanRef}"`,
+      exec,
     });
-    const mergeCode = mergeRes?.status ?? mergeRes?.exitCode ?? (mergeRes?.error ? 1 : 0);
-    if (mergeRes?.error || mergeCode !== 0) {
-      throw new Error(`git merge ${resolvedRef} failed in "${targetDir}": ${mergeRes?.error?.message || mergeRes?.stderr || mergeRes?.stdout}`);
+
+    // Promote verified merge into lane worktree (abort cleanly on unexpected local dirty conflict).
+    const promoteMergeRes = exec(
+      "git",
+      ["-C", targetDir, "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", mergeSha],
+      gitOpts,
+    );
+    const promoteMergeCode = promoteMergeRes?.status ?? promoteMergeRes?.exitCode ?? (promoteMergeRes?.error ? 1 : 0);
+    if (promoteMergeRes?.error || promoteMergeCode !== 0) {
+      exec("git", ["-C", targetDir, "merge", "--abort"], gitOpts);
+      throw new Error(
+        `git merge ${cleanRef} failed in "${targetDir}": ${promoteMergeRes?.error?.message || promoteMergeRes?.stderr || promoteMergeRes?.stdout}`,
+      );
     }
 
     if (store?.recordEvent && mission) {
@@ -952,9 +1534,22 @@ export function ingestCloudArtifact(
       touchedFiles,
       targetDir,
     };
+  } finally {
+    if (stagingCreated) {
+      try {
+        if (existsSync(stagingDir)) {
+          unmountAllJunctions(stagingDir);
+        }
+      } catch {}
+      exec("git", ["-C", repoRoot, "worktree", "remove", "--force", stagingDir], gitOpts);
+      if (existsSync(stagingDir)) {
+        try {
+          rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        } catch {}
+      }
+      exec("git", ["-C", repoRoot, "worktree", "prune"], gitOpts);
+    }
   }
-
-  throw new Error("ingestCloudArtifact requires either patchText/patchPath with expectedSha256, or branchRef.");
 }
 
 function invokeDevinBridge(toolName, payload, { bridgePath = defaultDevinVmBridge(), nodeExe = process.execPath, runner, timeoutMs = 120_000 } = {}) {

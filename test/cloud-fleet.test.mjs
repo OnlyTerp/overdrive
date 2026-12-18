@@ -23,6 +23,7 @@ import {
   ingestCloudArtifact,
   pollCloudJob,
   redactSecrets,
+  scanForSecrets,
   spawnDevinSandbox,
 } from "../src/cloud-fleet.mjs";
 import { createToolHandler } from "../src/mcp.mjs";
@@ -851,5 +852,594 @@ describe("adhd-bridge: planPodTournament", () => {
       deniedDevinFleet,
     );
     assert.notEqual(deniedRouted.lanes[0].worker.harness, "devin");
+  });
+});
+
+describe("cloud-fleet Wave 2: isolated staging worktree audit & MCP default runVerify (P1_7602ce00)", () => {
+  it("requires provisioned worktreePath (WORKTREE_REQUIRED) and blocks mnemonic, quoted, timestamp, copy-to, symlink, and out-of-scope bypasses", () => {
+    const repo = initTempGitRepo();
+    writeFileSync(path.join(repo, "src", "other.mjs"), "export const other = 1;\n", "utf8");
+    runGit(repo, "add", "src/other.mjs");
+    runGit(repo, "commit", "-m", "add other file");
+
+    const dataDir = makeTempDir("ing-w2-data");
+    const wtBase = makeTempDir("ing-w2-wt");
+    const prevWt = process.env.OVERDRIVE_WT_ROOT;
+    process.env.OVERDRIVE_WT_ROOT = wtBase;
+    cleanupFns.push(() => {
+      if (prevWt === undefined) delete process.env.OVERDRIVE_WT_ROOT;
+      else process.env.OVERDRIVE_WT_ROOT = prevWt;
+    });
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+    const m = store.createMission({ title: "Ingest Staging Audit", goal: "Block parser bypasses", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+    });
+    store.freezeContracts(m.id);
+
+    const validPatch = [
+      "diff --git a/src/core/worker.mjs b/src/core/worker.mjs",
+      "--- a/src/core/worker.mjs",
+      "+++ b/src/core/worker.mjs",
+      "@@ -1 +1 @@",
+      "-export const run = () => 'v1';",
+      "+export const run = () => 'v2';",
+      "",
+    ].join("\n");
+    const validSha = createHash("sha256").update(validPatch, "utf8").digest("hex");
+
+    // 1. Missing lane.worktreePath MUST throw WORKTREE_REQUIRED and NEVER mutate mission.repoRoot
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { patchText: validPatch, expectedSha256: validSha }),
+      (err) => err?.code === "WORKTREE_REQUIRED" && /WORKTREE_REQUIRED/.test(err.message),
+    );
+    assert.equal(readFileSync(path.join(repo, "src", "core", "worker.mjs"), "utf8"), "export const run = () => 'v1';\n");
+
+    const { mission: frozen } = provisionWorktrees(store, m.id);
+    const coreWt = frozen.lanes[0].worktreePath;
+    const contractBefore = readFileSync(path.join(coreWt, "src", "contracts.mjs"), "utf8");
+    const workerBefore = readFileSync(path.join(coreWt, "src", "core", "worker.mjs"), "utf8");
+    const otherBefore = readFileSync(path.join(coreWt, "src", "other.mjs"), "utf8");
+
+    const shaOf = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+    const assertLaneUnchanged = () => {
+      assert.equal(readFileSync(path.join(coreWt, "src", "contracts.mjs"), "utf8"), contractBefore);
+      assert.equal(readFileSync(path.join(coreWt, "src", "core", "worker.mjs"), "utf8"), workerBefore);
+      assert.equal(readFileSync(path.join(coreWt, "src", "other.mjs"), "utf8"), otherBefore);
+      assert.equal(runGit(coreWt, "status", "--porcelain").stdout.trim(), "");
+    };
+
+    // 2. Mnemonic prefixes (i/ and w/) touching frozen contract -> CONTRACT_TAMPERED
+    const mnemonicPatch = [
+      "diff --git i/src/contracts.mjs w/src/contracts.mjs",
+      "--- i/src/contracts.mjs",
+      "+++ w/src/contracts.mjs",
+      "@@ -1 +1 @@",
+      "-export const CONTRACT_VER = 1;",
+      "+export const CONTRACT_VER = 99;",
+      "",
+    ].join("\n");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { patchText: mnemonicPatch, expectedSha256: shaOf(mnemonicPatch) }),
+      (err) => err?.code === "CONTRACT_TAMPERED",
+    );
+    assertLaneUnchanged();
+
+    // 3. Quoted paths touching frozen contract -> CONTRACT_TAMPERED
+    const quotedPatch = [
+      'diff --git "a/src/contracts.mjs" "b/src/contracts.mjs"',
+      '--- "a/src/contracts.mjs"',
+      '+++ "b/src/contracts.mjs"',
+      "@@ -1 +1 @@",
+      "-export const CONTRACT_VER = 1;",
+      "+export const CONTRACT_VER = 100;",
+      "",
+    ].join("\n");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { patchText: quotedPatch, expectedSha256: shaOf(quotedPatch) }),
+      (err) => err?.code === "CONTRACT_TAMPERED",
+    );
+    assertLaneUnchanged();
+
+    // 4. GNU diff -u timestamps touching frozen contract -> CONTRACT_TAMPERED
+    const gnuTimestampPatch = [
+      "--- a/src/contracts.mjs\t2026-12-17 00:00:00.000000000 +0000",
+      "+++ b/src/contracts.mjs\t2026-12-17 00:00:01.000000000 +0000",
+      "@@ -1 +1 @@",
+      "-export const CONTRACT_VER = 1;",
+      "+export const CONTRACT_VER = 101;",
+      "",
+    ].join("\n");
+    assert.throws(
+      () =>
+        ingestCloudArtifact(store, m.id, "core", {
+          patchText: gnuTimestampPatch,
+          expectedSha256: shaOf(gnuTimestampPatch),
+        }),
+      (err) => err?.code === "CONTRACT_TAMPERED",
+    );
+    assertLaneUnchanged();
+
+    // 5. copy to header targeting out-of-scope file -> SCOPE_VIOLATION, and delete+copy contract -> CONTRACT_TAMPERED
+    const copyOutOfScope = [
+      "diff --git a/src/core/worker.mjs b/src/copied-evil.mjs",
+      "copy from src/core/worker.mjs",
+      "copy to src/copied-evil.mjs",
+      "",
+    ].join("\n");
+    assert.throws(
+      () =>
+        ingestCloudArtifact(store, m.id, "core", {
+          patchText: copyOutOfScope,
+          expectedSha256: shaOf(copyOutOfScope),
+        }),
+      (err) => err?.code === "SCOPE_VIOLATION",
+    );
+    assert.equal(existsSync(path.join(coreWt, "src", "copied-evil.mjs")), false);
+    assertLaneUnchanged();
+
+    const copyContractPatch = [
+      "diff --git a/src/contracts.mjs b/src/contracts.mjs",
+      "deleted file mode 100644",
+      "--- a/src/contracts.mjs",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const CONTRACT_VER = 1;",
+      "diff --git a/src/core/worker.mjs b/src/contracts.mjs",
+      "copy from src/core/worker.mjs",
+      "copy to src/contracts.mjs",
+      "",
+    ].join("\n");
+    assert.throws(
+      () =>
+        ingestCloudArtifact(store, m.id, "core", {
+          patchText: copyContractPatch,
+          expectedSha256: shaOf(copyContractPatch),
+        }),
+      (err) => err?.code === "CONTRACT_TAMPERED",
+    );
+    assertLaneUnchanged();
+
+    // 6. Mode 120000 symlink even inside ownedGlobs -> SYMLINK_FORBIDDEN
+    const symlinkPatch = [
+      "diff --git a/src/core/evil-link.mjs b/src/core/evil-link.mjs",
+      "new file mode 120000",
+      "index 0000000..2e65efe",
+      "--- /dev/null",
+      "+++ b/src/core/evil-link.mjs",
+      "@@ -0,0 +1 @@",
+      "+../contracts.mjs",
+      "\\ No newline at end of file",
+      "",
+    ].join("\n");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { patchText: symlinkPatch, expectedSha256: shaOf(symlinkPatch) }),
+      (err) => err?.code === "SYMLINK_FORBIDDEN",
+    );
+    assert.equal(existsSync(path.join(coreWt, "src", "core", "evil-link.mjs")), false);
+    assertLaneUnchanged();
+
+    // 7. Out-of-scope patch edit -> SCOPE_VIOLATION
+    const oosPatch = [
+      "diff --git a/src/other.mjs b/src/other.mjs",
+      "--- a/src/other.mjs",
+      "+++ b/src/other.mjs",
+      "@@ -1 +1 @@",
+      "-export const other = 1;",
+      "+export const other = 2;",
+      "",
+    ].join("\n");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { patchText: oosPatch, expectedSha256: shaOf(oosPatch) }),
+      (err) => err?.code === "SCOPE_VIOLATION",
+    );
+    assertLaneUnchanged();
+
+    // 8. Out-of-scope branch edit -> SCOPE_VIOLATION and lane worktree stays clean
+    runGit(repo, "checkout", "-b", "cloud/oos-branch", frozen.freezeCommit);
+    writeFileSync(path.join(repo, "src", "other.mjs"), "export const other = 999;\n", "utf8");
+    runGit(repo, "add", "src/other.mjs");
+    runGit(repo, "commit", "-m", "out of scope cloud branch");
+    runGit(repo, "checkout", "-");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { branchRef: "cloud/oos-branch" }),
+      (err) => err?.code === "SCOPE_VIOLATION",
+    );
+    assertLaneUnchanged();
+
+    // Verify all temporary staging worktrees were removed in finally
+    const stagingBase = path.join(wtBase, ".ingest-staging");
+    if (existsSync(stagingBase)) {
+      assert.deepEqual(readdirSync(stagingBase), []);
+    }
+  });
+
+  it("handles regex-metacharacter remotes, leaves lane clean on conflicting merge, and defaults MCP runVerify to true", async () => {
+    const repo = initTempGitRepo();
+    const bareRemote = makeTempDir("cf-bare-remote");
+    runGit(bareRemote, "init", "--bare");
+
+    // Remote name with regex metacharacters (., +, $) must work via prefix checks (no unescaped RegExp)
+    const metaRemote = "prod.v1+test$0";
+    runGit(repo, "remote", "add", metaRemote, bareRemote);
+
+    const dataDir = makeTempDir("ing-rem-data");
+    const wtBase = makeTempDir("ing-rem-wt");
+    const prevWt = process.env.OVERDRIVE_WT_ROOT;
+    const prevAipc = process.env.OVERDRIVE_DISABLE_AIPC;
+    process.env.OVERDRIVE_WT_ROOT = wtBase;
+    process.env.OVERDRIVE_DISABLE_AIPC = "1";
+    cleanupFns.push(() => {
+      if (prevWt === undefined) delete process.env.OVERDRIVE_WT_ROOT;
+      else process.env.OVERDRIVE_WT_ROOT = prevWt;
+      if (prevAipc === undefined) delete process.env.OVERDRIVE_DISABLE_AIPC;
+      else process.env.OVERDRIVE_DISABLE_AIPC = prevAipc;
+    });
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+    const m = store.createMission({ title: "Remote & Conflict", goal: "Verify remote fetch, conflict cleanup & MCP default verify", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -v" }],
+    });
+    store.freezeContracts(m.id);
+    const { mission: frozen } = provisionWorktrees(store, m.id);
+    const coreWt = frozen.lanes[0].worktreePath;
+
+    // Push cloud/remote-ok to bare remote, delete local branch so ingest MUST fetch from metaRemote via remotes/<metaRemote>/cloud/*
+    runGit(repo, "checkout", "-b", "cloud/remote-ok", frozen.freezeCommit);
+    writeFileSync(path.join(repo, "src", "core", "remote-ok.mjs"), "export const remoteOk = true;\n", "utf8");
+    runGit(repo, "add", "src/core/remote-ok.mjs");
+    runGit(repo, "commit", "-m", "remote cloud commit");
+    runGit(repo, "push", metaRemote, "cloud/remote-ok");
+    runGit(repo, "checkout", "-");
+    runGit(repo, "branch", "-D", "cloud/remote-ok");
+
+    const fetched = ingestCloudArtifact(store, m.id, "core", {
+      branchRef: `remotes/${metaRemote}/cloud/remote-ok`,
+      remote: metaRemote,
+    });
+    assert.equal(fetched.ok, true);
+    assert.equal(existsSync(path.join(coreWt, "src", "core", "remote-ok.mjs")), true);
+
+    // Create a genuine merge conflict on src/core/worker.mjs
+    writeFileSync(path.join(coreWt, "src", "core", "worker.mjs"), "export const run = () => 'lane-side';\n", "utf8");
+    runGit(coreWt, "add", "src/core/worker.mjs");
+    runGit(coreWt, "commit", "-m", "lane local edit");
+    const laneHeadBeforeConflict = runGit(coreWt, "rev-parse", "HEAD").stdout.trim();
+
+    runGit(repo, "checkout", "-b", "cloud/conflict-core", frozen.freezeCommit);
+    writeFileSync(path.join(repo, "src", "core", "worker.mjs"), "export const run = () => 'cloud-conflict-side';\n", "utf8");
+    runGit(repo, "add", "src/core/worker.mjs");
+    runGit(repo, "commit", "-m", "conflicting cloud edit");
+    runGit(repo, "checkout", "-");
+
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { branchRef: "cloud/conflict-core" }),
+      (err) => err?.code === "MERGE_CONFLICT" || /MERGE_CONFLICT|merge/i.test(err.message),
+    );
+    // Zero MERGE_HEAD and zero dirty files in lane.worktreePath!
+    const mergeHeadCheck = spawnSync("git", ["-C", coreWt, "rev-parse", "--verify", "MERGE_HEAD"], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+    });
+    assert.notEqual(mergeHeadCheck.status, 0, "lane worktree must have zero MERGE_HEAD after failed merge");
+    assert.equal(runGit(coreWt, "status", "--porcelain").stdout.trim(), "");
+    assert.equal(runGit(coreWt, "rev-parse", "HEAD").stdout.trim(), laneHeadBeforeConflict);
+
+    // MCP overdrive_ingest_patch MUST run auditAndVerifyLane by default when runVerify is omitted
+    const handler = createToolHandler(store);
+    const defaultVerifyPatch = [
+      "diff --git a/src/core/default-verify.mjs b/src/core/default-verify.mjs",
+      "new file mode 100644",
+      "index 0000000..0cfbf08",
+      "--- /dev/null",
+      "+++ b/src/core/default-verify.mjs",
+      "@@ -0,0 +1 @@",
+      "+export const defaultVerified = true;",
+      "",
+    ].join("\n");
+    const dvSha = createHash("sha256").update(defaultVerifyPatch, "utf8").digest("hex");
+    const mcpDefaultOut = await handler("overdrive_ingest_patch", {
+      missionId: m.id,
+      laneId: "core",
+      patchText: defaultVerifyPatch,
+      expectedSha256: dvSha,
+    });
+    assert.equal(mcpDefaultOut.ok, true);
+    assert.ok(mcpDefaultOut.verify, "overdrive_ingest_patch must run auditAndVerifyLane when runVerify is omitted");
+    assert.equal(mcpDefaultOut.verify.ok, true);
+    assert.equal(mcpDefaultOut.verify.scopeOk, true);
+
+    // Explicit opt-out runVerify: false skips auditAndVerifyLane
+    const optOutPatch = [
+      "diff --git a/src/core/opt-out.mjs b/src/core/opt-out.mjs",
+      "new file mode 100644",
+      "index 0000000..0cfbf08",
+      "--- /dev/null",
+      "+++ b/src/core/opt-out.mjs",
+      "@@ -0,0 +1 @@",
+      "+export const optedOut = true;",
+      "",
+    ].join("\n");
+    const ooSha = createHash("sha256").update(optOutPatch, "utf8").digest("hex");
+    const mcpOptOut = await handler("overdrive_ingest_patch", {
+      missionId: m.id,
+      laneId: "core",
+      patchText: optOutPatch,
+      expectedSha256: ooSha,
+      runVerify: false,
+    });
+    assert.equal(mcpOptOut.ok, true);
+    assert.equal(mcpOptOut.verify, undefined);
+  });
+});
+
+describe("cloud-fleet Wave 2: hardened spend ledger, secret scanner & devin-vm polling (P1_829910f6)", () => {
+  it("redacts devin-vm commands, blocks sensitive attachment filenames & secret file contents even with redactSecrets: true", () => {
+    const ledgerDir = makeTempDir("w2-sec-ledger");
+    const attachDir = makeTempDir("w2-attach");
+
+    // 1. devin-vm command redaction before vm_exec and inside boundPrompt
+    const vmPayloads = [];
+    const mockVmRunner = (_cmd, args) => {
+      const tool = args[2];
+      const payload = JSON.parse(args[4]);
+      vmPayloads.push({ tool, payload });
+      if (tool === "vm_spawn") return { status: 0, stdout: JSON.stringify({ session_id: "vm-red-1" }) };
+      if (tool === "vm_exec") return { status: 0, stdout: JSON.stringify({ exit_code: 0, stdout: "OK" }) };
+      return { status: 0, stdout: JSON.stringify({ ok: true }) };
+    };
+    const rawBearer = "Bearer super_secret_devin_token_abcdef123456";
+    const vmOut = dispatchCloudWorker(null, "m-redact", "vm-lane", {
+      provider: "devin-vm",
+      redactSecrets: true,
+      command: `curl -H "Authorization: ${rawBearer}" https://api.example.com/status`,
+      bridgePath: "/mock/bridge.mjs",
+      ledgerDir,
+      runner: mockVmRunner,
+    });
+    assert.equal(vmOut.ok, true);
+    assert.equal(vmOut.boundPrompt.includes(rawBearer), false);
+    assert.match(vmOut.boundPrompt, /<redacted>/);
+    const execCall = vmPayloads.find((p) => p.tool === "vm_exec");
+    assert.ok(execCall, "vm_exec must have been called");
+    assert.equal(execCall.payload.command.includes(rawBearer), false);
+    assert.match(execCall.payload.command, /<redacted>/);
+
+    // 2. Sensitive filenames rejected by scanForSecrets and blocked even when redactSecrets: true
+    for (const name of ["cert.pem", "tls.key", "bundle.p12", "store.pfx", "id_rsa", "id_ed25519", ".npmrc", ".netrc", ".pypirc", "credentials.json"]) {
+      const p = path.join(attachDir, name);
+      writeFileSync(p, "harmless text\n", "utf8");
+      const hits = scanForSecrets("", [p]);
+      assert.ok(hits.some((h) => h.includes("sensitive_file")), `expected sensitive_file hit for ${name}`);
+    }
+    const pemPath = path.join(attachDir, "cert.pem");
+    assert.throws(
+      () =>
+        dispatchCloudWorker(null, "m-pem", "core", {
+          provider: "claude-cloud",
+          prompt: "Safe prompt",
+          attachFiles: [pemPath],
+          redactSecrets: true,
+          ledgerDir,
+          runner: () => ({ status: 0, stdout: "{}" }),
+        }),
+      (err) => err?.code === "CLOUD_SECRET_REDACTION_BLOCKED",
+    );
+
+    // 3. Plain text file containing an API key is detected by content scan and blocked even with redactSecrets: true
+    const secretNote = path.join(attachDir, "notes.txt");
+    writeFileSync(secretNote, "debug token = sk-ant-api03-1234567890abcdef12345\n", "utf8");
+    const contentHits = scanForSecrets("", [secretNote]);
+    assert.ok(contentHits.some((h) => h.includes("attach_secret:api_key_sk")));
+    assert.throws(
+      () =>
+        dispatchCloudWorker(null, "m-txt", "core", {
+          provider: "claude-cloud",
+          prompt: "Safe prompt",
+          attachFiles: [secretNote],
+          redactSecrets: true,
+          ledgerDir,
+          runner: () => ({ status: 0, stdout: "{}" }),
+        }),
+      (err) => err?.code === "CLOUD_SECRET_REDACTION_BLOCKED",
+    );
+
+    // 4. Directory / unreadable sensitive path fails closed
+    const dirHits = scanForSecrets("", [attachDir]);
+    assert.ok(dirHits.some((h) => h.includes("attach_unreadable")));
+  });
+
+  it("validates local runner binaries before ledger claim, enforces atomic dual-key locking with rollback, and polls dynamically", () => {
+    const repo = initTempGitRepo();
+    const dataDir = makeTempDir("w2-led-data");
+    const ledgerDir = makeTempDir("w2-led-dir");
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Ledger Hardening", goal: "Verify preflight & dual-key locking", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        { id: "lane-preflight", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" },
+        { id: "lane-dual-fwd", ownedGlobs: ["src/a/**"], verifyCmd: "node -v" },
+        { id: "lane-dual-rev", ownedGlobs: ["src/b/**"], verifyCmd: "node -v" },
+      ],
+    });
+
+    // 1. Missing local connectAnythingPath or bridgePath MUST throw before writing any ledger file
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "lane-preflight", {
+          provider: "codex-cloud",
+          prompt: "Run preflight test",
+          connectAnythingPath: path.join(ledgerDir, "does-not-exist-ca.mjs"),
+          ledgerDir,
+        }),
+      (err) => err?.code === "CLOUD_RUNNER_MISSING" && /Cloud runner not found/i.test(err.message),
+    );
+    assert.deepEqual(readdirSync(ledgerDir), [], "missing connectAnythingPath must write zero ledger files");
+
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "lane-preflight", {
+          provider: "devin-vm",
+          prompt: "Run vm preflight",
+          bridgePath: path.join(ledgerDir, "does-not-exist-bridge.mjs"),
+          ledgerDir,
+        }),
+      (err) => err?.code === "CLOUD_RUNNER_MISSING" && /Devin VM bridge not found/i.test(err.message),
+    );
+    assert.deepEqual(readdirSync(ledgerDir), [], "missing bridgePath must write zero ledger files");
+
+    // Subsequent valid dispatch succeeds WITHOUT forceRetry because ledger was not burned!
+    const validAfterPreflight = dispatchCloudWorker(store, m.id, "lane-preflight", {
+      provider: "codex-cloud",
+      prompt: "Valid retry after fixing path",
+      ledgerDir,
+      runner: () => ({ status: 0, stdout: "g-preflight-ok" }),
+    });
+    assert.equal(validAfterPreflight.ok, true);
+
+    // 2. Dual-key dispatch: missionId with store followed by mission.slug without store MUST fail with CLOUD_SPAWN_ALREADY_ATTEMPTED
+    let dualCalls = 0;
+    const countingRunner = () => {
+      dualCalls++;
+      return { status: 0, stdout: JSON.stringify({ id: `g-${dualCalls}`, status: "spawned" }) };
+    };
+    const firstDual = dispatchCloudWorker(store, m.id, "lane-dual-fwd", {
+      provider: "codex-cloud",
+      prompt: "First spawn via missionId",
+      ledgerDir,
+      runner: countingRunner,
+    });
+    assert.equal(firstDual.ok, true);
+    assert.equal(dualCalls, 1);
+
+    assert.throws(
+      () =>
+        dispatchCloudWorker(null, m.slug, "lane-dual-fwd", {
+          provider: "codex-cloud",
+          prompt: "Duplicate spawn via mission.slug without store",
+          ledgerDir,
+          runner: countingRunner,
+        }),
+      (err) => err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED",
+    );
+    assert.equal(dualCalls, 1);
+
+    // Reverse dual-key order: slug without store first, then missionId with store -> rejects & rolls back first lock cleanly
+    const revLedger = makeTempDir("w2-rev-ledger");
+    const revSlugFirst = dispatchCloudWorker(null, m.slug, "lane-dual-rev", {
+      provider: "codex-cloud",
+      prompt: "Slug first",
+      ledgerDir: revLedger,
+      runner: countingRunner,
+    });
+    assert.equal(revSlugFirst.ok, true);
+    assert.equal(readdirSync(revLedger).length, 1);
+
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "lane-dual-rev", {
+          provider: "codex-cloud",
+          prompt: "MissionId second must roll back any partial lock",
+          ledgerDir: revLedger,
+          runner: countingRunner,
+        }),
+      (err) => err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED",
+    );
+    assert.equal(dualCalls, 2);
+    // Only the original slug ledger file remains (zero orphan lock file for m.id!)
+    assert.equal(readdirSync(revLedger).length, 1);
+
+    // 3. Direct wx EEXIST race conversion & atomic forceRetry/update leave no stray .tmp/.lock files
+    const raceDir = makeTempDir("w2-race-ledger");
+    const c1 = claimSingleAttemptKey("race-slug", "lane-1", "codex-cloud", raceDir);
+    assert.throws(
+      () => claimSingleAttemptKey("race-slug", "lane-1", "codex-cloud", raceDir),
+      (err) => err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED",
+    );
+    c1.update({ status: "failed_no_retry" });
+    const c2 = claimSingleAttemptKey("race-slug", "lane-1", "codex-cloud", raceDir, { forceRetry: true });
+    assert.equal(c2.record.retryCount, 1);
+    assert.equal(c2.record.forcedRetry, true);
+    assert.deepEqual(
+      readdirSync(raceDir).filter((f) => f.includes(".tmp-") || f.endsWith(".lock")),
+      [],
+    );
+
+    // 4. pollCloudJob resolves OVERDRIVE_CONNECT_ANYTHING dynamically and routes devin-vm properly
+    const prevCa = process.env.OVERDRIVE_CONNECT_ANYTHING;
+    const prevBridge = process.env.OVERDRIVE_DEVIN_VM_BRIDGE;
+    cleanupFns.push(() => {
+      if (prevCa === undefined) delete process.env.OVERDRIVE_CONNECT_ANYTHING;
+      else process.env.OVERDRIVE_CONNECT_ANYTHING = prevCa;
+      if (prevBridge === undefined) delete process.env.OVERDRIVE_DEVIN_VM_BRIDGE;
+      else process.env.OVERDRIVE_DEVIN_VM_BRIDGE = prevBridge;
+    });
+
+    process.env.OVERDRIVE_CONNECT_ANYTHING = "/runtime/dynamic/connect-anything.mjs";
+    let capturedCaArgs = null;
+    const dynPoll = pollCloudJob("g-dynamic-1", {
+      runner: (_cmd, args) => {
+        capturedCaArgs = args;
+        return { status: 0, stdout: JSON.stringify({ id: "g-dynamic-1", status: "done" }) };
+      },
+    });
+    assert.equal(dynPoll.ok, true);
+    assert.equal(dynPoll.status, "done");
+    assert.equal(capturedCaArgs[0], "/runtime/dynamic/connect-anything.mjs");
+
+    // devin-vm archived -> returns done directly without spawning bridge or connect-anything
+    let devinRunnerCalls = 0;
+    const archivedPoll = pollCloudJob(
+      { provider: "devin-vm", sessionId: "vm-arch-1", vmArchived: true },
+      {
+        runner: () => {
+          devinRunnerCalls++;
+          return { status: 0, stdout: "{}" };
+        },
+      },
+    );
+    assert.equal(archivedPoll.ok, true);
+    assert.equal(archivedPoll.provider, "devin-vm");
+    assert.equal(archivedPoll.status, "done");
+    assert.equal(archivedPoll.vmArchived, true);
+    assert.equal(devinRunnerCalls, 0);
+
+    // devin-vm live -> queries Devin VM bridge (honoring OVERDRIVE_DEVIN_VM_BRIDGE fallback)
+    process.env.OVERDRIVE_DEVIN_VM_BRIDGE = "/runtime/dynamic/devin-bridge.mjs";
+    let capturedBridgeArgs = null;
+    const liveVmPoll = pollCloudJob(
+      { provider: "devin-vm", sessionId: "vm-live-2", vmArchived: false },
+      {
+        runner: (_cmd, args) => {
+          capturedBridgeArgs = args;
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              session_id: "vm-live-2",
+              status: "running",
+              is_archived: false,
+              url: "https://app.devin.ai/sessions/vm-live-2",
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(liveVmPoll.ok, true);
+    assert.equal(liveVmPoll.provider, "devin-vm");
+    assert.equal(liveVmPoll.status, "running");
+    assert.equal(liveVmPoll.sessionId, "vm-live-2");
+    assert.equal(capturedBridgeArgs[0], "/runtime/dynamic/devin-bridge.mjs");
+    assert.equal(capturedBridgeArgs[1], "call");
+    assert.equal(capturedBridgeArgs[2], "vm_status");
   });
 });

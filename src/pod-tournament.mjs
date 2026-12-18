@@ -3,14 +3,29 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { adhdDataDir, assertLoopbackAdhdOrigin, planPodTournament, readAdhdSessionDetail } from "./adhd-bridge.mjs";
+import {
+  adhdDataDir,
+  assertLoopbackAdhdOrigin,
+  planPodTournament,
+  readAdhdSessionDetail,
+  sanitizeAdhdConfiguration,
+} from "./adhd-bridge.mjs";
 import { extractTopologyFromText } from "./topology-extractor.mjs";
 import { SCHEMA_VERSION } from "./ui-contracts.mjs";
 
 export const SEED_CONTEXT_MAX_BYTES = 500_000;
 const DEFAULT_SEED_TARGET_BYTES = 480_000;
-const TERMINAL_STATES = new Set(["completed", "complete", "done", "stopped", "finished", "ready", "failed", "error"]);
-const FAILED_STATES = new Set(["failed", "error"]);
+export const TERMINAL_STATES = new Set([
+  "completed",
+  "limited",
+  "stopped",
+  "restored",
+  "failed",
+  "interrupted",
+  "blocked",
+  "recording_failed",
+]);
+export const FAILED_STATES = new Set(["failed", "interrupted", "blocked", "recording_failed"]);
 
 export const POD_TOURNAMENT_DDL = `
   CREATE TABLE IF NOT EXISTS pod_tournaments (
@@ -204,16 +219,51 @@ async function adhdJsonFetch(originUrl, pathname, { method = "POST", body = unde
   }
 }
 
+function buildAdhdStartBody({ requestId, goal, context, contextFile, configuration }) {
+  const normReqId = String(requestId || "").trim();
+  const normGoal = String(goal || "").trim();
+  if (!normReqId) throw httpError(400, "ADHD runtime start requires a deterministic requestId.");
+  if (!normGoal) throw httpError(400, "ADHD runtime start requires a non-empty goal.");
+  const hasContext = context !== undefined && context !== null;
+  const hasContextFile = contextFile !== undefined && contextFile !== null && String(contextFile).trim() !== "";
+  if (hasContext && hasContextFile) {
+    throw httpError(400, "ADHD runtime start forbids passing both context and contextFile simultaneously.");
+  }
+  if (hasContextFile && !path.isAbsolute(String(contextFile))) {
+    throw httpError(400, `ADHD runtime start requires an absolute contextFile path; got "${String(contextFile)}".`);
+  }
+  let cleanConfig;
+  try {
+    cleanConfig = sanitizeAdhdConfiguration(configuration);
+  } catch (err) {
+    throw httpError(400, err.message);
+  }
+  return {
+    requestId: normReqId,
+    goal: normGoal,
+    ...(hasContext ? { context: String(context) } : {}),
+    ...(hasContextFile ? { contextFile: String(contextFile) } : {}),
+    configuration: cleanConfig,
+  };
+}
+
 async function startAdhdSession(originUrl, payload, { fetchImpl, timeoutMs }) {
-  const { json } = await adhdJsonFetch(originUrl, "/api/tools", {
+  const body = buildAdhdStartBody(payload);
+  const { json } = await adhdJsonFetch(originUrl, "/api/runtime/start", {
     method: "POST",
-    body: { name: "goal_loop_start", arguments: payload },
+    body,
     fetchImpl,
     timeoutMs,
   });
-  const sessionId = json?.sessionId || json?.id || json?.session?.id || json?.result?.sessionId;
+  const sessionId =
+    json?.sessionId ||
+    json?.id ||
+    json?.session?.id ||
+    json?.run?.sessionId ||
+    json?.workspace?.id ||
+    json?.result?.sessionId;
   if (!sessionId || typeof sessionId !== "string") {
-    throw httpError(502, `ADHD goal_loop_start did not return a sessionId: ${JSON.stringify(json).slice(0, 240)}`);
+    throw httpError(502, `ADHD POST /api/runtime/start did not return a sessionId: ${JSON.stringify(json).slice(0, 240)}`);
   }
   return sessionId;
 }
@@ -229,28 +279,36 @@ async function pollAdhdSessionUntilDone(originUrl, sessionId, { fetchImpl, pollI
       timeoutMs: Math.min(timeoutMs, 15_000),
     });
     lastStatus = json;
-    const state = String(json?.state || json?.status || "").trim().toLowerCase();
+    const state = String(json?.run?.state || json?.state || json?.status || "").trim().toLowerCase();
     if (TERMINAL_STATES.has(state)) {
       if (FAILED_STATES.has(state)) {
-        throw httpError(502, `ADHD session "${sessionId}" ended with state "${state}": ${String(json?.error || json?.detail || "")}`);
+        throw httpError(
+          502,
+          `ADHD session "${sessionId}" ended with state "${state}": ${String(json?.run?.detail || json?.error || json?.detail || "")}`,
+        );
       }
       return json;
     }
     await sleep(pollIntervalMs);
   }
-  throw httpError(504, `Timed out waiting for ADHD session "${sessionId}" (last state: ${String(lastStatus?.state || "unknown")}).`);
+  throw httpError(
+    504,
+    `Timed out waiting for ADHD session "${sessionId}" (last state: ${String(lastStatus?.run?.state || lastStatus?.state || "unknown")}).`,
+  );
 }
 
 async function fetchAdhdFullDocument(originUrl, sessionId, { fetchImpl, timeoutMs, dataDir }) {
   try {
-    const { json, text } = await adhdJsonFetch(originUrl, `/api/runtime/document?sessionId=${encodeURIComponent(sessionId)}`, {
-      method: "GET",
+    const { json, text } = await adhdJsonFetch(originUrl, "/api/runtime/document", {
+      method: "POST",
+      body: { sessionId },
       fetchImpl,
       timeoutMs: Math.min(timeoutMs, 15_000),
     });
     if (typeof json?.markdown === "string") return json.markdown;
     if (typeof json?.document === "string") return json.document;
     if (typeof json?.content === "string") return json.content;
+    if (typeof json?.text === "string") return json.text;
     if (typeof json?.raw === "string" && json.raw.length > 0) return json.raw;
     if (text) return text;
   } catch (err) {
@@ -277,7 +335,7 @@ export async function runPodTournament(
     goal = "Architecture & Swarm Topology Design",
     contextSummary = "",
     totalThinkers = 12,
-    podSize = 5,
+    podSize = 4,
     activeHarness = "antigravity",
     fleet = null,
     adhdDataDirOverride = null,
@@ -344,13 +402,19 @@ export async function runPodTournament(
     const pass1ByPodId = new Map((state.pass1Sessions || []).map((s) => [s.podId, s]));
     for (const pod of plan.pass1Pods) {
       if (!pass1ByPodId.has(pod.podId)) {
+        const podGoal = pod.goal || `${plan.goal} [Pod ${pod.podId}: ${pod.focus}]`;
+        const podContext =
+          pod.seedContext ||
+          [String(contextSummary || "").trim(), pod.roleSummary || `Pod ${pod.podId} Focus Lens: ${pod.focus}`]
+            .filter(Boolean)
+            .join("\n\n");
         const sessionId = await startAdhdSession(
           originUrl,
           {
-            goal: `${plan.goal} [Pod ${pod.podId}: ${pod.focus}]`,
-            context: contextSummary || "",
+            requestId: `${id}:${pod.podId}`,
+            goal: podGoal,
+            context: podContext,
             configuration: pod.configuration,
-            podId: pod.podId,
           },
           { fetchImpl, timeoutMs: safeTimeout },
         );
@@ -383,23 +447,31 @@ export async function runPodTournament(
     let finalSource = pass1Docs[0]?.podId || "pod-1";
 
     if (plan.mode === "two-pass-tournament" && plan.pass2Apex) {
-      const compacted = compactPass1Outputs(pass1Docs, { goal: plan.goal, maxBytes: maxSeedBytes });
-      const seedDir = path.join(store.dataDir, "tournaments");
+      const apexGuidanceBlock = [
+        plan.pass2Apex.roleSummary || "",
+        plan.pass2Apex.task ? `Task: ${plan.pass2Apex.task}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const guidanceBytes = apexGuidanceBlock ? Buffer.byteLength(`${apexGuidanceBlock}\n\n`, "utf8") : 0;
+      const effectiveMaxBytes = Math.max(4096, Math.min(SEED_CONTEXT_MAX_BYTES, Math.trunc(Number(maxSeedBytes) || DEFAULT_SEED_TARGET_BYTES)) - guidanceBytes);
+      const compacted = compactPass1Outputs(pass1Docs, { goal: plan.goal, maxBytes: effectiveMaxBytes });
+      const seedMarkdown = apexGuidanceBlock ? `${apexGuidanceBlock}\n\n${compacted.markdown}` : compacted.markdown;
+      const seedDir = path.resolve(store.dataDir, "tournaments");
       mkdirSync(seedDir, { recursive: true });
-      const seedPath = path.join(seedDir, `${id}-pass2-seed.md`).replaceAll("\\", "/");
-      writeFileSync(seedPath, compacted.markdown, "utf8");
+      const seedPath = path.resolve(seedDir, `${id}-pass2-seed.md`);
+      writeFileSync(seedPath, seedMarkdown, "utf8");
+      const seedBytes = Buffer.byteLength(seedMarkdown, "utf8");
 
       let pass2SessionId = state.pass2SessionId;
       if (!pass2SessionId) {
         pass2SessionId = await startAdhdSession(
           originUrl,
           {
-            goal: `${plan.goal} [Pass 2 Apex Synthesis]`,
-            context: compacted.markdown,
+            requestId: `${id}:apex`,
+            goal: plan.pass2Apex.goal || `${plan.goal} [Pass 2 Apex Synthesis]`,
             contextFile: seedPath,
             configuration: plan.pass2Apex.configuration,
-            requiredOutputKeys: plan.pass2Apex.requiredOutputKeys,
-            podId: "apex",
           },
           { fetchImpl, timeoutMs: safeTimeout },
         );
@@ -410,7 +482,7 @@ export async function runPodTournament(
         mergedSeedPath: seedPath,
         divergenceSummary: {
           ...compacted.divergenceSummary,
-          seedBytes: compacted.byteLength,
+          seedBytes,
           compacted: compacted.compacted,
         },
       });

@@ -7,6 +7,8 @@ export { toPublicRatchetSpec };
 
 const METRIC_LINE_RE = /^OVERDRIVE_METRICS_JSON:(?:\[nonce=([a-zA-Z0-9_-]+)\]:)?\s*(\{.*\})\s*$/;
 const METRIC_PREFIX_RE = /^OVERDRIVE_METRICS_JSON:(?:\[nonce=([a-zA-Z0-9_-]+)\]:)?\s*(.*)$/;
+const METRIC_KEY_RE = /^[a-zA-Z0-9_.-]+$/;
+const RATCHET_OPS = new Set([">=", "<=", "==", "delta>=", "delta<="]);
 
 const FORBIDDEN_PRIVATE_KEYS = Object.freeze([
   "holdoutCmd",
@@ -22,10 +24,16 @@ const FORBIDDEN_PRIVATE_KEYS = Object.freeze([
 /** Remove all coordinator-private holdout fields, including holdoutMetricsSpec aliases. */
 export function stripPrivateRatchetFields(spec) {
   const pub = toPublicRatchetSpec(spec);
-  if (pub && typeof pub === "object") {
+  if (pub && typeof pub === "object" && !Array.isArray(pub)) {
     for (const k of FORBIDDEN_PRIVATE_KEYS) {
       delete pub[k];
     }
+    pub.holdoutConfigured = Boolean(
+      spec?.holdoutCmd ||
+        spec?.holdoutConfigured ||
+        spec?.holdoutMetrics !== undefined ||
+        spec?.holdoutMetricsSpec !== undefined,
+    );
   }
   return pub;
 }
@@ -230,8 +238,140 @@ function compareMetricRule(rule, actual, scopeLabel = "") {
   };
 }
 
-function evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations) {
+function validateMetricRuleEntry(rule, label, seen) {
+  const errors = [];
+  if (!isPlainObject(rule)) {
+    return { ok: false, errors: [`HOLDOUT_SPEC_INVALID: ${label} must be a plain object`], rule: null };
+  }
+  if (typeof rule.name !== "string" || !rule.name.trim() || !METRIC_KEY_RE.test(rule.name)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.name invalid`);
+  } else if (seen.has(rule.name)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: duplicate holdout metric "${rule.name}"`);
+  } else {
+    seen.add(rule.name);
+  }
+  const op = rule.op ?? (rule.direction === "lower" ? "<=" : ">=");
+  if (!RATCHET_OPS.has(op)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.op invalid: ${String(op)}`);
+  }
+  if (rule.direction !== undefined && rule.direction !== "higher" && rule.direction !== "lower") {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.direction must be "higher" or "lower"`);
+  }
+  if (rule.baseline !== undefined && !isFiniteNum(rule.baseline)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.baseline must be a finite number`);
+  }
+  if (rule.target !== undefined && !isFiniteNum(rule.target)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.target must be a finite number`);
+  }
+  if (rule.baseline === undefined && rule.target === undefined) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label} requires finite baseline or target`);
+  }
+  if (rule.tolerance !== undefined && (!isFiniteNum(rule.tolerance) || rule.tolerance < 0)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.tolerance must be a finite number >= 0`);
+  }
+  if (rule.maxRegression !== undefined && (!isFiniteNum(rule.maxRegression) || rule.maxRegression < 0)) {
+    errors.push(`HOLDOUT_SPEC_INVALID: ${label}.maxRegression must be a finite number >= 0`);
+  }
+  return { ok: errors.length === 0, errors, rule: errors.length === 0 ? { ...rule, op } : null };
+}
+
+function normalizeAndValidateHoldoutSpec(spec) {
+  if (!isPlainObject(spec)) {
+    return {
+      ok: false,
+      errors: ["HOLDOUT_SPEC_INVALID: ratchet spec must be a plain object"],
+      rules: [],
+      hasExplicitRules: false,
+    };
+  }
+  const errors = [];
+  const rules = [];
+  const seen = new Set();
+  let hasExplicitRules = false;
+
+  if (spec.holdoutCmd !== undefined && (typeof spec.holdoutCmd !== "string" || !spec.holdoutCmd.trim())) {
+    errors.push("HOLDOUT_SPEC_INVALID: holdoutCmd must be a non-empty string when set");
+  }
+  if (spec.holdoutEnv !== undefined) {
+    if (!isPlainObject(spec.holdoutEnv)) {
+      errors.push("HOLDOUT_SPEC_INVALID: holdoutEnv must be a plain object");
+    } else {
+      for (const [k, v] of Object.entries(spec.holdoutEnv)) {
+        if (!k || typeof k !== "string") {
+          errors.push("HOLDOUT_SPEC_INVALID: holdoutEnv keys must be non-empty strings");
+        } else if (v === null || v === undefined || typeof v === "object") {
+          errors.push(`HOLDOUT_SPEC_INVALID: holdoutEnv.${k} must be a primitive value`);
+        }
+      }
+    }
+  }
+  if (spec.holdoutCwd !== undefined && (typeof spec.holdoutCwd !== "string" || !spec.holdoutCwd.trim())) {
+    errors.push("HOLDOUT_SPEC_INVALID: holdoutCwd must be a non-empty string when set");
+  }
+
+  for (const [fieldName, raw] of [
+    ["holdoutMetrics", spec.holdoutMetrics],
+    ["holdoutMetricsSpec", spec.holdoutMetricsSpec],
+  ]) {
+    if (raw === undefined) continue;
+    hasExplicitRules = true;
+    if (Array.isArray(raw)) {
+      if (raw.length === 0) {
+        errors.push(`HOLDOUT_SPEC_INVALID: ${fieldName} array must be non-empty when set`);
+        continue;
+      }
+      raw.forEach((entry, idx) => {
+        const res = validateMetricRuleEntry(entry, `${fieldName}[${idx}]`, seen);
+        if (res.ok) rules.push(res.rule);
+        else errors.push(...res.errors);
+      });
+    } else if (isPlainObject(raw)) {
+      const entries = Object.entries(raw);
+      if (entries.length === 0) {
+        errors.push(`HOLDOUT_SPEC_INVALID: ${fieldName} object must be non-empty when set`);
+        continue;
+      }
+      for (const [k, val] of entries) {
+        if (!k || !METRIC_KEY_RE.test(k)) {
+          errors.push(`HOLDOUT_SPEC_INVALID: ${fieldName} metric key "${k}" invalid`);
+          continue;
+        }
+        if (isFiniteNum(val)) {
+          if (seen.has(k)) {
+            errors.push(`HOLDOUT_SPEC_INVALID: duplicate holdout metric "${k}"`);
+          } else {
+            seen.add(k);
+            rules.push({ name: k, target: val, baseline: val, op: ">=" });
+          }
+        } else if (isPlainObject(val)) {
+          const candidate = { ...val, name: val.name !== undefined ? val.name : k };
+          const res = validateMetricRuleEntry(candidate, `${fieldName}.${k}`, seen);
+          if (res.ok) rules.push(res.rule);
+          else errors.push(...res.errors);
+        } else {
+          errors.push(
+            `HOLDOUT_SPEC_INVALID: ${fieldName}.${k} threshold must be a finite number or rule object, got ${typeof val === "string" ? JSON.stringify(val) : String(val)}`,
+          );
+        }
+      }
+    } else {
+      errors.push(
+        `HOLDOUT_SPEC_INVALID: ${fieldName} must be an array or plain object, got ${raw === null ? "null" : typeof raw}`,
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, errors, rules, hasExplicitRules };
+}
+
+export function evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations = []) {
   let holdoutPassed = true;
+  const specCheck = normalizeAndValidateHoldoutSpec(spec);
+
+  if (!specCheck.ok) {
+    holdoutPassed = false;
+    violations.push(...specCheck.errors);
+  }
 
   if (holdoutExitCode !== null && holdoutExitCode !== undefined) {
     if (!Number.isInteger(holdoutExitCode) || holdoutExitCode !== 0) {
@@ -240,60 +380,49 @@ function evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations
     }
   }
 
-  const hasExplicitHoldoutSpec = Boolean(spec.holdoutMetrics || spec.holdoutMetricsSpec);
+  if (!specCheck.ok) {
+    return false;
+  }
+
   if (holdoutMetrics === null || holdoutMetrics === undefined) {
-    if (holdoutExitCode === 0 && hasExplicitHoldoutSpec) {
+    if (
+      specCheck.hasExplicitRules &&
+      (holdoutExitCode === 0 || holdoutExitCode === null || holdoutExitCode === undefined)
+    ) {
       holdoutPassed = false;
       violations.push("METRICS_MISSING: holdout exited 0 without emitting OVERDRIVE_METRICS_JSON for holdoutMetrics");
     }
     return holdoutPassed;
   }
 
-  if (holdoutMetrics !== null && holdoutMetrics !== undefined) {
-    const check = validateMetricsObject(holdoutMetrics, []);
-    if (!check.ok) {
-      holdoutPassed = false;
-      violations.push(check.error);
-      return holdoutPassed;
-    }
-    const hm = check.metrics;
-    const customRules = Array.isArray(spec.holdoutMetrics)
-      ? spec.holdoutMetrics
-      : Array.isArray(spec.holdoutMetricsSpec)
-        ? spec.holdoutMetricsSpec
-        : null;
+  const check = validateMetricsObject(holdoutMetrics, []);
+  if (!check.ok) {
+    holdoutPassed = false;
+    violations.push(check.error);
+    return false;
+  }
+  const hm = check.metrics;
 
-    if (customRules) {
-      for (const rule of customRules) {
-        if (!Object.hasOwn(hm, rule.name)) {
-          holdoutPassed = false;
-          violations.push(`METRICS_MISSING_KEY: holdout missing metric "${rule.name}"`);
-          continue;
-        }
-        const cmp = compareMetricRule(rule, hm[rule.name], "holdout");
-        if (!cmp.passed) {
-          holdoutPassed = false;
-          violations.push(cmp.violation);
-        }
+  if (specCheck.hasExplicitRules) {
+    for (const rule of specCheck.rules) {
+      if (!Object.hasOwn(hm, rule.name)) {
+        holdoutPassed = false;
+        violations.push(`METRICS_MISSING_KEY: holdout missing metric "${rule.name}"`);
+        continue;
       }
-    } else if (isPlainObject(spec.holdoutMetrics)) {
-      for (const [k, minVal] of Object.entries(spec.holdoutMetrics)) {
-        if (!Object.hasOwn(hm, k)) {
-          holdoutPassed = false;
-          violations.push(`METRICS_MISSING_KEY: holdout missing metric "${k}"`);
-        } else if (isFiniteNum(minVal) && hm[k] < minVal) {
-          holdoutPassed = false;
-          violations.push(`METRIC_REGRESSION: holdout ${k}=${hm[k]} < ${minVal}`);
-        }
+      const cmp = compareMetricRule(rule, hm[rule.name], "holdout");
+      if (!cmp.passed) {
+        holdoutPassed = false;
+        violations.push(cmp.violation);
       }
-    } else if (Array.isArray(spec.metrics)) {
-      for (const rule of spec.metrics) {
-        if (!Object.hasOwn(hm, rule.name)) continue;
-        const cmp = compareMetricRule(rule, hm[rule.name], "holdout");
-        if (!cmp.passed) {
-          holdoutPassed = false;
-          violations.push(cmp.violation);
-        }
+    }
+  } else if (Array.isArray(spec?.metrics) && spec.metrics.length > 0) {
+    for (const rule of spec.metrics) {
+      if (!Object.hasOwn(hm, rule.name)) continue;
+      const cmp = compareMetricRule(rule, hm[rule.name], "holdout");
+      if (!cmp.passed) {
+        holdoutPassed = false;
+        violations.push(cmp.violation);
       }
     }
   }
@@ -304,7 +433,7 @@ function evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations
 /**
  * Evaluate a ratchet contract against stdout/metrics + exitCode + optional private holdout inputs.
  * Fails closed on non-zero exit, missing/spoofed metrics, coverageFloor violations,
- * metric regressions, or holdout failures. Strips all private keys before returning.
+ * metric regressions, or holdout failures (including holdout-only specs). Strips all private keys before returning.
  */
 export function evaluateRatchet(
   spec,
@@ -318,12 +447,27 @@ export function evaluateRatchet(
   } = {},
 ) {
   const publicSpec = stripPrivateRatchetFields(spec);
-  const specCheck = validateRatchetSpec(spec, { allowHoldout: true });
+  const publicMetricsRules = Array.isArray(spec?.metrics) ? spec.metrics : [];
+  const hasPublicMetrics = publicMetricsRules.length > 0;
+  const hasHoldoutSpecFields = Boolean(
+    spec?.holdoutCmd !== undefined ||
+      spec?.holdoutMetrics !== undefined ||
+      spec?.holdoutMetricsSpec !== undefined,
+  );
+  const isHoldoutOnlySpec =
+    hasHoldoutSpecFields &&
+    (spec?.metrics === undefined || (Array.isArray(spec.metrics) && spec.metrics.length === 0));
+
+  const rawSpecCheck = validateRatchetSpec(spec, { allowHoldout: true });
+  const baseSpecErrors = (rawSpecCheck.errors || []).filter(
+    (e) => !(isHoldoutOnlySpec && e === "ratchet.metrics must be a non-empty array"),
+  );
+  const holdoutSpecCheck = normalizeAndValidateHoldoutSpec(spec);
+  const specErrors = [...baseSpecErrors, ...holdoutSpecCheck.errors];
+
   const holdoutConfigured = Boolean(
-    spec?.holdoutCmd ||
+    hasHoldoutSpecFields ||
       spec?.holdoutConfigured ||
-      spec?.holdoutMetrics ||
-      spec?.holdoutMetricsSpec ||
       holdoutExitCode !== null ||
       holdoutMetrics !== null,
   );
@@ -332,8 +476,8 @@ export function evaluateRatchet(
   const baselineOut = {};
   const deltasOut = {};
 
-  if (!specCheck.ok) {
-    violations.push(`RATCHET_SPEC_INVALID: ${specCheck.errors.join("; ")}`);
+  if (specErrors.length > 0) {
+    violations.push(`RATCHET_SPEC_INVALID: ${specErrors.join("; ")}`);
     const out = {
       ok: false,
       exitCode: normalizedExitCode,
@@ -351,7 +495,7 @@ export function evaluateRatchet(
     return out;
   }
 
-  for (const rule of spec.metrics) {
+  for (const rule of publicMetricsRules) {
     baselineOut[rule.name] = rule.baseline !== undefined ? rule.baseline : rule.target;
   }
 
@@ -361,7 +505,7 @@ export function evaluateRatchet(
 
   const requiredKeys = Array.from(
     new Set([
-      ...spec.metrics.map((m) => m.name),
+      ...publicMetricsRules.map((m) => m.name),
       ...(spec.coverageFloor?.countMetric ? [spec.coverageFloor.countMetric] : []),
     ]),
   );
@@ -370,20 +514,37 @@ export function evaluateRatchet(
   let nonce = null;
 
   if (normalizedExitCode === 0) {
-    if (metrics !== null && metrics !== undefined) {
-      const check = validateMetricsObject(metrics, requiredKeys);
+    if (hasPublicMetrics || spec.coverageFloor) {
+      if (metrics !== null && metrics !== undefined) {
+        const check = validateMetricsObject(metrics, requiredKeys);
+        if (!check.ok) {
+          violations.push(check.error);
+        } else {
+          resolvedMetrics = check.metrics;
+        }
+      } else {
+        const extracted = extractOverdriveMetrics(stdout, { expectedNonce, requiredKeys });
+        nonce = extracted.nonce;
+        if (!extracted.ok) {
+          violations.push(extracted.error);
+        } else {
+          resolvedMetrics = extracted.metrics;
+        }
+      }
+    } else if (metrics !== null && metrics !== undefined) {
+      const check = validateMetricsObject(metrics, []);
       if (!check.ok) {
         violations.push(check.error);
       } else {
         resolvedMetrics = check.metrics;
       }
-    } else {
-      const extracted = extractOverdriveMetrics(stdout, { expectedNonce, requiredKeys });
-      nonce = extracted.nonce;
-      if (!extracted.ok) {
-        violations.push(extracted.error);
-      } else {
+    } else if (String(stdout || "").trim()) {
+      const extracted = extractOverdriveMetrics(stdout, { expectedNonce, requiredKeys: [] });
+      if (extracted.ok) {
+        nonce = extracted.nonce;
         resolvedMetrics = extracted.metrics;
+      } else if (extracted.code !== "METRICS_MISSING") {
+        violations.push(extracted.error);
       }
     }
   }
@@ -406,8 +567,8 @@ export function evaluateRatchet(
     }
   }
 
-  if (normalizedExitCode === 0 && Object.keys(resolvedMetrics).length > 0) {
-    for (const rule of spec.metrics) {
+  if (normalizedExitCode === 0 && hasPublicMetrics && Object.keys(resolvedMetrics).length > 0) {
+    for (const rule of publicMetricsRules) {
       if (!Object.hasOwn(resolvedMetrics, rule.name)) continue;
       const actual = resolvedMetrics[rule.name];
       const cmp = compareMetricRule(rule, actual);
@@ -422,6 +583,9 @@ export function evaluateRatchet(
   if (holdoutConfigured) {
     if (holdoutExitCode !== null || holdoutMetrics !== null) {
       holdoutPassed = evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations);
+    } else if (!hasPublicMetrics) {
+      holdoutPassed = false;
+      violations.push("HOLDOUT_FAILED: holdout-only spec requires holdout execution result");
     } else {
       holdoutPassed = null;
     }
