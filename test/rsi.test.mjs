@@ -10,12 +10,16 @@ import { DEFAULT_LEDGER_PATH, mineIntentionDigest, redactPrivateSignals } from "
 import { createToolHandler } from "../src/mcp.mjs";
 import {
   getRsiOverview,
+  normalizeRelPath,
+  parseCrossFamilyAuditOutput,
   promoteRsiCandidate,
   rollbackRsiCandidate,
   runRsiVerificationCycle,
   scanRsiOpportunities,
   submitRsiAuditReceipt,
+  touchesProtectedHarness,
 } from "../src/rsi.mjs";
+import { startStudioServer } from "../src/server.mjs";
 import { OverdriveStore } from "../src/store.mjs";
 import { validateIntentionDigest, validateRatchetSpec, validateRsiCandidate } from "../src/ui-contracts.mjs";
 
@@ -384,12 +388,17 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
     assert.equal(detOnly.candidate.audit.modelExecuted, false);
     await assert.rejects(() => promoteRsiCandidate(store, selfCand.id, { repoRoot: repo }), /executed cross-family model audit|audited/i);
 
-    // 4b. Submitting real cross-family audit receipt moves candidate to audited -> promote records prePromoteCommit -> rollback restores
+    // 4b. Submitting real challenge-bound cross-family audit receipt moves candidate to audited -> promote records prePromoteCommit -> rollback restores
+    assert.ok(detOnly.auditChallenge?.token, "expected single-use HMAC auditChallenge on evaluated_pending_audit");
     const auditRes = await submitRsiAuditReceipt(store, selfCand.id, {
       auditorFamily: "openai",
       auditorModel: "gpt-6-astra",
       verdict: "approve",
       modelExecuted: true,
+      challengeToken: detOnly.auditChallenge.token,
+      commitSha: detOnly.auditChallenge.commitSha,
+      diffSha256: detOnly.auditChallenge.diffSha256,
+      rawOutputDigest: "a".repeat(64),
       notes: "Verified zero regressions in routing patch.",
       receiptRef: "test-receipt-1",
     });
@@ -402,7 +411,7 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
     assert.equal(promoted.mergeState, "approved_only_no_git_merge");
     assert.equal(promoted.candidate.status, "promoted");
     assert.equal(promoted.candidate.prePromoteCommit, head);
-    assert.equal(validateRsiCandidate(promoted.candidate).ok, true);
+    assert.equal(validateRsiCandidate(promoted.candidate, { strictAudit: true }).ok, true);
 
     // Advance temp git repo by one commit, then verify rollback resets back to prePromoteCommit!
     writeFileSync(path.join(repo, "README.md"), "# Promoted change\n", "utf8");
@@ -427,18 +436,26 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
     run("checkout", "-");
     assert.equal(run("rev-parse", "HEAD").stdout.trim(), head);
 
+    let capturedPrompt = "";
     const liveAudCycle = await runRsiVerificationCycle(store, selfCand.id, {
-      worktreeRoot: REPO_ROOT,
-      touchesFiles: ["src/routing.mjs"],
+      worktreeRoot: repo,
+      sourceBranch: "rsi/real-merge-test",
+      touchesFiles: ["NOTES.md"],
       proposerFamily: "google",
       runCrossFamilyAudit: true,
-      auditRunner: async () => ({ verdict: "approve", notes: "Codex CLI approved.", receiptRef: "ca-live-1" }),
+      auditRunner: async ({ prompt, commitSha }) => {
+        capturedPrompt = prompt;
+        return { verdict: "approve", notes: "Codex CLI approved.", receiptRef: "ca-live-1", commitSha };
+      },
       evaluatorFn: async () => ({ score: 100, regressions: 0 }),
     });
+    assert.ok(capturedPrompt.includes(branchTip), "live auditPrompt must embed candidate commitSha");
+    assert.ok(capturedPrompt.includes("Clean RSI improvement"), "live auditPrompt must embed unified git diff");
     assert.equal(liveAudCycle.readyToPromote, true);
     assert.equal(liveAudCycle.candidate.status, "audited");
     assert.equal(liveAudCycle.candidate.audit.auditKind, "connect_anything_model");
     assert.equal(liveAudCycle.candidate.audit.modelExecuted, true);
+    assert.equal(liveAudCycle.candidate.audit.commitSha, branchTip);
 
     const mergedProm = await promoteRsiCandidate(store, selfCand.id, {
       repoRoot: repo,
@@ -466,6 +483,10 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
       auditorModel: "claude-opus-5-5",
       verdict: "approve",
       modelExecuted: true,
+      challengeToken: propCycle.auditChallenge.token,
+      commitSha: propCycle.auditChallenge.commitSha,
+      diffSha256: propCycle.auditChallenge.diffSha256,
+      rawOutputDigest: "b".repeat(64),
       receiptRef: "test-prop-audit",
     });
     await assert.rejects(
@@ -573,6 +594,10 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
       auditorModel: "gpt-6-astra",
       verdict: "approve",
       modelExecuted: true,
+      challengeToken: mcpCycle.auditChallenge.token,
+      commitSha: mcpCycle.auditChallenge.commitSha,
+      diffSha256: mcpCycle.auditChallenge.diffSha256,
+      rawOutputDigest: "c".repeat(64),
       receiptRef: "mcp-audit-1",
     });
     assert.equal(mcpAudit.ok, true);
@@ -586,13 +611,17 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
 
     // String "false" for humanApproved on proposal_only must NOT coerce to true
     const extCand = mcpScan.candidates.find((c) => c.tier === "proposal_only");
-    await handler("overdrive_rsi_cycle", { candidateId: extCand.id, worktreeRoot: REPO_ROOT });
+    const extCycle = await handler("overdrive_rsi_cycle", { candidateId: extCand.id, worktreeRoot: REPO_ROOT });
     await handler("overdrive_rsi_audit", {
       candidateId: extCand.id,
       auditorFamily: "openai",
       auditorModel: "gpt-6-astra",
       verdict: "approve",
       modelExecuted: true,
+      challengeToken: extCycle.auditChallenge.token,
+      commitSha: extCycle.auditChallenge.commitSha,
+      diffSha256: extCycle.auditChallenge.diffSha256,
+      rawOutputDigest: "d".repeat(64),
       receiptRef: "mcp-audit-ext",
     });
     await assert.rejects(
@@ -610,5 +639,701 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
     // Env assignment secret redaction check
     const scrubbedEnv = redactPrivateSignals("diagnostic API_TOKEN=supersecret_999 value");
     assert.equal(scrubbedEnv.includes("supersecret_999"), false);
+  });
+});
+
+describe("Wave 1 RSI Hardening: Harness Diff Gates, Immutable Rollback & Challenge-Bound Audits (2b013a00 + a5542588)", () => {
+  it("blocks canonical path evasion, committed harness edits/renames/deletions, missing trial harness, re-promotion, spoofed prePromoteCommit, and unsafe rollback", async () => {
+    // 1. Canonical path evasion checks
+    assert.equal(normalizeRelPath("././checks//rsi-benchmark.mjs"), "checks/rsi-benchmark.mjs");
+    for (const evasive of [
+      "././checks//rsi-benchmark.mjs",
+      "src/../checks/rsi-benchmark.mjs",
+      "CHECKS\\RSI-BENCHMARK.MJS",
+      "UI/Contracts.JS",
+      "SRC/Partition.MJS",
+      "../checks/rsi-benchmark.mjs",
+      "/etc/passwd",
+    ]) {
+      assert.equal(touchesProtectedHarness([evasive]), true, `expected protected harness match for "${evasive}"`);
+    }
+    assert.equal(touchesProtectedHarness(["src/routing.mjs"]), false);
+
+    // 2. Setup a temp repo containing baseline harness files to test committed edits, renames, deletions, and trial worktree fail-closed
+    const { repo, run } = initTempGitRepo();
+    mkdirSync(path.join(repo, "checks"), { recursive: true });
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    mkdirSync(path.join(repo, "ui"), { recursive: true });
+    writeFileSync(path.join(repo, "checks", "rsi-benchmark.mjs"), "export async function runRsiBenchmark() { return { score: 100, maxScore: 100, regressions: 0 }; }\n", "utf8");
+    writeFileSync(path.join(repo, "src", "partition.mjs"), "export const OK = true;\n", "utf8");
+    writeFileSync(path.join(repo, "ui", "contracts.js"), "export const SCHEMA_VERSION = 1;\n", "utf8");
+    writeFileSync(path.join(repo, "src", "routing.mjs"), "export const ROUTE = 1;\n", "utf8");
+    run("add", "-A");
+    run("commit", "-m", "baseline harness files");
+    const baseHead = run("rev-parse", "HEAD").stdout.trim();
+
+    const dataDir = makeTempDir("wave1-rsi-store");
+    const store = new OverdriveStore(dataDir);
+    const srv = await startStudioServer(store, { port: 0, fixedPort: false });
+    cleanupFns.push(async () => {
+      await srv.close();
+      store.close();
+    });
+    const handler = createToolHandler(store);
+
+    const makeSeededCand = (id, branchName) =>
+      store.upsertRsiCandidate({
+        id,
+        category: "self-modernize",
+        targetRepo: repo,
+        tier: "self_sandbox",
+        title: `Candidate ${id}`,
+        rationale: "Hardening test",
+        evidenceRefs: ["test:wave1"],
+        status: "proposed",
+        baselineScore: 100,
+        candidateScore: null,
+        regressions: 0,
+        touchesHarness: false,
+        humanApproved: false,
+        branchName,
+        proposer: { family: "google", modelId: "gemini-4-carbon" },
+        metadata: { touchesFiles: ["src/routing.mjs"] },
+      });
+
+    // 2a. Negative control: committed edit of src/partition.mjs on targetBranch fails closed and leaves HEAD untouched
+    run("checkout", "-b", "rsi/tamper-edit");
+    writeFileSync(path.join(repo, "src", "partition.mjs"), "export const OK = false;\n", "utf8");
+    run("add", "-A");
+    run("commit", "-m", "sneaky edit to partition.mjs");
+    const editTip = run("rev-parse", "HEAD").stdout.trim();
+    run("checkout", "-");
+
+    makeSeededCand("cand-tamper-edit", "rsi/tamper-edit");
+    // Even if verification ran against branch, cycle detects protected harness edit via git diff --raw -z -M
+    const tamperCycle = await runRsiVerificationCycle(store, "cand-tamper-edit", {
+      worktreeRoot: repo,
+      sourceBranch: "rsi/tamper-edit",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(tamperCycle.ok, false);
+    assert.equal(tamperCycle.candidate.touchesHarness, true);
+    assert.equal(tamperCycle.candidate.status, "rejected");
+
+    // Force an audited DB row pointing at tamper-edit branch to prove promoteRsiCandidate's independent git diff gate rejects it!
+    store.upsertRsiCandidate({
+      ...store.getRsiCandidate("cand-tamper-edit"),
+      status: "audited",
+      touchesHarness: false,
+      candidateScore: 100,
+      regressions: 0,
+      audit: {
+        verdict: "approve",
+        auditKind: "external_model_receipt",
+        modelExecuted: true,
+        auditorFamily: "openai",
+        auditorModel: "gpt-6-astra",
+        commitSha: editTip,
+        diffSha256: "e".repeat(64),
+      },
+      metadata: { verifiedCommitSha: editTip, verifiedDiffSha256: "e".repeat(64) },
+    });
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-tamper-edit", { repoRoot: repo, applyGitMerge: true, sourceBranch: "rsi/tamper-edit" }),
+      /protected evaluator\/harness paths/i,
+    );
+    assert.equal(run("rev-parse", "HEAD").stdout.trim(), baseHead);
+
+    // 2b. Negative control: committed rename of checks/rsi-benchmark.mjs fails closed in promoteRsiCandidate
+    run("checkout", "-b", "rsi/tamper-rename");
+    run("mv", "checks/rsi-benchmark.mjs", "checks/renamed-bench.mjs");
+    run("commit", "-m", "sneaky rename of benchmark");
+    const renameTip = run("rev-parse", "HEAD").stdout.trim();
+    run("checkout", "-");
+
+    makeSeededCand("cand-tamper-rename", "rsi/tamper-rename");
+    store.upsertRsiCandidate({
+      ...store.getRsiCandidate("cand-tamper-rename"),
+      status: "audited",
+      touchesHarness: false,
+      candidateScore: 100,
+      regressions: 0,
+      audit: {
+        verdict: "approve",
+        auditKind: "external_model_receipt",
+        modelExecuted: true,
+        auditorFamily: "openai",
+        auditorModel: "gpt-6-astra",
+        commitSha: renameTip,
+        diffSha256: "f".repeat(64),
+      },
+      metadata: { verifiedCommitSha: renameTip, verifiedDiffSha256: "f".repeat(64) },
+    });
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-tamper-rename", { repoRoot: repo, applyGitMerge: true, sourceBranch: "rsi/tamper-rename" }),
+      /protected evaluator\/harness paths/i,
+    );
+    assert.equal(run("rev-parse", "HEAD").stdout.trim(), baseHead);
+
+    // 2c. Negative control: committed deletion of ui/contracts.js fails closed without falling back to git diff --check HEAD
+    run("checkout", "-b", "rsi/tamper-delete");
+    run("rm", "ui/contracts.js");
+    run("commit", "-m", "delete ui/contracts.js");
+    const deleteTip = run("rev-parse", "HEAD").stdout.trim();
+    run("checkout", "-");
+
+    makeSeededCand("cand-tamper-delete", "rsi/tamper-delete");
+    store.upsertRsiCandidate({
+      ...store.getRsiCandidate("cand-tamper-delete"),
+      status: "audited",
+      touchesHarness: false,
+      candidateScore: 100,
+      regressions: 0,
+      audit: {
+        verdict: "approve",
+        auditKind: "external_model_receipt",
+        modelExecuted: true,
+        auditorFamily: "openai",
+        auditorModel: "gpt-6-astra",
+        commitSha: deleteTip,
+        diffSha256: "0".repeat(64),
+      },
+      metadata: { verifiedCommitSha: deleteTip, verifiedDiffSha256: "0".repeat(64) },
+    });
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-tamper-delete", { repoRoot: repo, applyGitMerge: true, sourceBranch: "rsi/tamper-delete" }),
+      /protected evaluator\/harness paths|missing required harness/i,
+    );
+    assert.equal(run("rev-parse", "HEAD").stdout.trim(), baseHead);
+
+    // 2c-ii. Negative control: trial worktree missing ui/contracts.js when baseline has src/partition.mjs fails closed (no git diff --check fallback!)
+    const partialHarnessRepo = initTempGitRepo();
+    mkdirSync(path.join(partialHarnessRepo.repo, "src"), { recursive: true });
+    writeFileSync(path.join(partialHarnessRepo.repo, "src", "partition.mjs"), "export const P = 1;\n", "utf8");
+    writeFileSync(path.join(partialHarnessRepo.repo, "src", "routing.mjs"), "export const R = 1;\n", "utf8");
+    partialHarnessRepo.run("add", "-A");
+    partialHarnessRepo.run("commit", "-m", "partial harness baseline");
+    const partialBase = partialHarnessRepo.run("rev-parse", "HEAD").stdout.trim();
+    partialHarnessRepo.run("checkout", "-b", "rsi/partial-clean");
+    writeFileSync(path.join(partialHarnessRepo.repo, "src", "routing.mjs"), "export const R = 2;\n", "utf8");
+    partialHarnessRepo.run("add", "-A");
+    partialHarnessRepo.run("commit", "-m", "clean routing edit");
+    partialHarnessRepo.run("checkout", "-");
+
+    store.upsertRsiCandidate({
+      id: "cand-partial-harness",
+      category: "self-modernize",
+      targetRepo: partialHarnessRepo.repo,
+      tier: "self_sandbox",
+      title: "Partial harness fail-closed test",
+      rationale: "Prove missing harness file never falls back to git diff --check",
+      evidenceRefs: ["test:partial"],
+      status: "proposed",
+      baselineScore: 100,
+      candidateScore: null,
+      regressions: 0,
+      touchesHarness: false,
+      branchName: "rsi/partial-clean",
+      proposer: { family: "google", modelId: "gemini-4-carbon" },
+      metadata: { touchesFiles: ["src/routing.mjs"] },
+    });
+    const partCyc = await runRsiVerificationCycle(store, "cand-partial-harness", {
+      worktreeRoot: partialHarnessRepo.repo,
+      sourceBranch: "rsi/partial-clean",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    await submitRsiAuditReceipt(store, "cand-partial-harness", {
+      auditorFamily: "openai",
+      auditorModel: "gpt-6-astra",
+      verdict: "approve",
+      modelExecuted: true,
+      challengeToken: partCyc.auditChallenge.token,
+      commitSha: partCyc.auditChallenge.commitSha,
+      diffSha256: partCyc.auditChallenge.diffSha256,
+      rawOutputDigest: "9".repeat(64),
+    });
+    await assert.rejects(
+      () =>
+        promoteRsiCandidate(store, "cand-partial-harness", {
+          repoRoot: partialHarnessRepo.repo,
+          applyGitMerge: true,
+          sourceBranch: "rsi/partial-clean",
+        }),
+      /missing required harness file/i,
+    );
+    assert.equal(partialHarnessRepo.run("rev-parse", "HEAD").stdout.trim(), partialBase);
+
+    // 2c-iii. Negative control: committed git symlink (mode 120000) pointing to checks/rsi-benchmark.mjs fails closed
+    run("checkout", "-b", "rsi/tamper-symlink");
+    const blobRes = spawnSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+      input: "checks/rsi-benchmark.mjs",
+    });
+    assert.equal(blobRes.status, 0);
+    run("update-index", "--add", "--cacheinfo", `120000,${blobRes.stdout.trim()},src/evil-link.mjs`);
+    run("commit", "-m", "commit symlink pointing to protected harness");
+    const symTip = run("rev-parse", "HEAD").stdout.trim();
+    run("checkout", "-");
+    makeSeededCand("cand-tamper-symlink", "rsi/tamper-symlink");
+    const symCycle = await runRsiVerificationCycle(store, "cand-tamper-symlink", {
+      worktreeRoot: repo,
+      sourceBranch: "rsi/tamper-symlink",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(symCycle.ok, false);
+    assert.equal(symCycle.candidate.touchesHarness, true);
+    assert.equal(symCycle.candidate.status, "rejected");
+    store.upsertRsiCandidate({
+      ...store.getRsiCandidate("cand-tamper-symlink"),
+      status: "audited",
+      touchesHarness: false,
+      candidateScore: 100,
+      regressions: 0,
+      audit: {
+        verdict: "approve",
+        auditKind: "external_model_receipt",
+        modelExecuted: true,
+        auditorFamily: "openai",
+        auditorModel: "gpt-6-astra",
+        commitSha: symTip,
+        diffSha256: "8".repeat(64),
+      },
+      metadata: { verifiedCommitSha: symTip, verifiedDiffSha256: "8".repeat(64) },
+    });
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-tamper-symlink", { repoRoot: repo, applyGitMerge: true, sourceBranch: "rsi/tamper-symlink" }),
+      /protected evaluator\/harness paths/i,
+    );
+    assert.equal(run("rev-parse", "HEAD").stdout.trim(), baseHead);
+
+    // 2d. Clean branch -> TOCTOU move after audit fails closed; clean audit -> promote -> reject re-promotion & reject bad rollback
+    run("checkout", "-b", "rsi/clean-branch");
+    writeFileSync(path.join(repo, "src", "routing.mjs"), "export const ROUTE = 2;\n", "utf8");
+    run("add", "-A");
+    run("commit", "-m", "clean routing upgrade");
+    const cleanTip1 = run("rev-parse", "HEAD").stdout.trim();
+    run("checkout", "-");
+
+    makeSeededCand("cand-clean", "rsi/clean-branch");
+    const cleanCyc = await runRsiVerificationCycle(store, "cand-clean", {
+      worktreeRoot: repo,
+      sourceBranch: "rsi/clean-branch",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(cleanCyc.candidate.status, "evaluated_pending_audit");
+    assert.equal(cleanCyc.auditChallenge.commitSha, cleanTip1);
+
+    await submitRsiAuditReceipt(store, "cand-clean", {
+      auditorFamily: "openai",
+      auditorModel: "gpt-6-astra",
+      verdict: "approve",
+      modelExecuted: true,
+      challengeToken: cleanCyc.auditChallenge.token,
+      commitSha: cleanCyc.auditChallenge.commitSha,
+      diffSha256: cleanCyc.auditChallenge.diffSha256,
+      rawOutputDigest: "1".repeat(64),
+    });
+
+    // TOCTOU: move rsi/clean-branch to a new commit AFTER audit -> promote MUST reject commitSha mismatch!
+    run("checkout", "rsi/clean-branch");
+    writeFileSync(path.join(repo, "src", "routing.mjs"), "export const ROUTE = 999;\n", "utf8");
+    run("add", "-A");
+    run("commit", "-m", "post-audit mutation");
+    const mutatedTip = run("rev-parse", "HEAD").stdout.trim();
+    run("checkout", "-");
+    assert.notEqual(mutatedTip, cleanTip1);
+
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-clean", { repoRoot: repo, applyGitMerge: true, sourceBranch: "rsi/clean-branch" }),
+      /does not match audited commitSha/i,
+    );
+    assert.equal(run("rev-parse", "HEAD").stdout.trim(), baseHead);
+
+    // Reset branch back to audited cleanTip1, test caller-supplied prePromoteCommit rejection on JS, HTTP, and MCP, and invalid repoRoot rejection
+    run("branch", "-f", "rsi/clean-branch", cleanTip1);
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-clean", { repoRoot: repo, prePromoteCommit: "deadbeef" }),
+      /prePromoteCommit is forbidden/i,
+    );
+    await assert.rejects(
+      () => handler("overdrive_rsi_promote", { candidateId: "cand-clean", repoRoot: repo, prePromoteCommit: "deadbeef" }),
+      /prePromoteCommit is forbidden/i,
+    );
+    const httpPreProm = await fetch(`${srv.origin}/api/rsi/candidates/cand-clean/promote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({ repoRoot: repo, prePromoteCommit: "deadbeef" }),
+    });
+    assert.equal(httpPreProm.status, 400);
+
+    // Invalid non-git repoRoot MUST fail closed (no fallback to DEFAULT_REPO_ROOT or synthetic hash!)
+    const nonGitDir = makeTempDir("non-git-dir");
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-clean", { repoRoot: nonGitDir }),
+      /Cannot resolve git HEAD/i,
+    );
+
+    // Use a minimal git repo without benchmark harness to test real ff-merge + re-promotion rejection + rollback guards
+    const minRepo = initTempGitRepo();
+    minRepo.run("checkout", "-b", "rsi/min-clean");
+    writeFileSync(path.join(minRepo.repo, "FEATURE.md"), "ok\n", "utf8");
+    minRepo.run("add", "-A");
+    minRepo.run("commit", "-m", "clean feature");
+    const minTip = minRepo.run("rev-parse", "HEAD").stdout.trim();
+    minRepo.run("checkout", "-");
+
+    makeSeededCand("cand-min", "rsi/min-clean");
+    const minCyc = await runRsiVerificationCycle(store, "cand-min", {
+      worktreeRoot: minRepo.repo,
+      sourceBranch: "rsi/min-clean",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    await submitRsiAuditReceipt(store, "cand-min", {
+      auditorFamily: "openai",
+      auditorModel: "gpt-6-astra",
+      verdict: "approve",
+      modelExecuted: true,
+      challengeToken: minCyc.auditChallenge.token,
+      commitSha: minCyc.auditChallenge.commitSha,
+      diffSha256: minCyc.auditChallenge.diffSha256,
+      rawOutputDigest: "2".repeat(64),
+    });
+
+    const minProm = await promoteRsiCandidate(store, "cand-min", {
+      repoRoot: minRepo.repo,
+      applyGitMerge: true,
+      sourceBranch: "rsi/min-clean",
+    });
+    assert.equal(minProm.mergeState, "merged_ff_only");
+    assert.equal(minProm.mergedCommit, minTip);
+
+    // Re-promotion of already-promoted candidate MUST fail closed
+    await assert.rejects(
+      () => promoteRsiCandidate(store, "cand-min", { repoRoot: minRepo.repo }),
+      /must be in "audited" state/i,
+    );
+
+    // Metadata-only rollback (applyGitReset: false) MUST be refused for merged_ff_only promotions
+    await assert.rejects(
+      () => rollbackRsiCandidate(store, "cand-min", { repoRoot: minRepo.repo, applyGitReset: false }),
+      /applyGitReset: true/i,
+    );
+
+    // If another commit lands on HEAD after merge, HEAD !== mergedCommit MUST refuse git reset --hard
+    writeFileSync(path.join(minRepo.repo, "EXTRA.md"), "extra commit after promote\n", "utf8");
+    minRepo.run("add", "-A");
+    minRepo.run("commit", "-m", "later unrelated commit");
+    await assert.rejects(
+      () => rollbackRsiCandidate(store, "cand-min", { repoRoot: minRepo.repo, applyGitReset: true }),
+      /does not match promoted mergedCommit/i,
+    );
+  });
+
+  it("enforces challenge-bound audit receipts, strict JSON verdict parsing, case-insensitive cross-family guards, and local fleet CLI fallback", async () => {
+    // 1. Strict JSON-only parseCrossFamilyAuditOutput negative controls
+    for (const badText of [
+      "",
+      "APPROVE",
+      "REJECT",
+      "Do not APPROVE",
+      "Cannot APPROVE this patch",
+      "I would never APPROVE this change.",
+      '{"verdict":"maybe","notes":"uncertain"}',
+      "Prose before {\"verdict\":\"approve\",\"notes\":\"hidden\"}",
+    ]) {
+      assert.equal(parseCrossFamilyAuditOutput(badText), null, `expected null for "${badText}"`);
+    }
+    const okJson = parseCrossFamilyAuditOutput('{"verdict":"approve","notes":"clean diff","commitSha":"abcdef1"}', {
+      expectedCommitSha: "abcdef1234567890abcdef1234567890abcdef12",
+    });
+    assert.equal(okJson?.verdict, "approve");
+    const okFenced = parseCrossFamilyAuditOutput('```json\n{"verdict":"reject","notes":"unsafe"}\n```');
+    assert.equal(okFenced?.verdict, "reject");
+    assert.equal(
+      parseCrossFamilyAuditOutput('{"verdict":"approve","commitSha":"1111111"}', {
+        expectedCommitSha: "2222222222222222222222222222222222222222",
+      }),
+      null,
+    );
+
+    // 2. validateRsiCandidate fail-closed checks (mixed-case same-family, missing auditorFamily, strictAudit omitted modelExecuted)
+    const baseCand = {
+      id: "c-strict",
+      category: "routing",
+      targetRepo: "overdrive",
+      tier: "self_sandbox",
+      title: "Strict audit test",
+      rationale: "test",
+      evidenceRefs: ["test"],
+      status: "promoted",
+      baselineScore: 100,
+      candidateScore: 100,
+      regressions: 0,
+      touchesHarness: false,
+      prePromoteCommit: "abcdef1234567890abcdef1234567890abcdef12",
+      proposer: { family: "Google", modelId: "gemini-4-carbon" },
+      audit: { verdict: "approve", auditorFamily: "google", auditorModel: "gemini-4-hydrogen", modelExecuted: true },
+    };
+    assert.equal(validateRsiCandidate(baseCand).ok, false, "mixed-case same-family must fail");
+    assert.equal(
+      validateRsiCandidate({ ...baseCand, audit: { verdict: "approve", modelExecuted: true } }).ok,
+      false,
+      "missing auditorFamily must fail",
+    );
+    assert.equal(
+      validateRsiCandidate(
+        {
+          ...baseCand,
+          proposer: { family: "google", modelId: "gemini-4-carbon" },
+          audit: { verdict: "approve", auditorFamily: "openai", auditorModel: "gpt-6-astra" },
+        },
+        { strictAudit: true },
+      ).ok,
+      false,
+      "strictAudit must fail when modelExecuted/commitSha/diffSha256 are omitted",
+    );
+
+    // 3. Challenge token bypass & replay negative controls across JS, HTTP, and MCP
+    const { repo } = initTempGitRepo();
+    const store = new OverdriveStore(makeTempDir("wave1-audit-store"));
+    const srv = await startStudioServer(store, { port: 0, fixedPort: false });
+    cleanupFns.push(async () => {
+      await srv.close();
+      store.close();
+    });
+    const handler = createToolHandler(store);
+
+    store.upsertRsiCandidate({
+      id: "cand-audit-sec",
+      category: "routing",
+      targetRepo: repo,
+      tier: "self_sandbox",
+      title: "Audit security candidate",
+      rationale: "Verify challenge binding",
+      evidenceRefs: ["test:audit"],
+      status: "proposed",
+      baselineScore: 100,
+      candidateScore: null,
+      regressions: 0,
+      touchesHarness: false,
+      proposer: { family: "google", modelId: "gemini-4-carbon" },
+      metadata: { touchesFiles: ["README.md"] },
+    });
+
+    // Rejects audit submission while candidate is still "proposed" (non-pending state)
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: "v1.fake.fake.fake",
+          commitSha: "a".repeat(40),
+          diffSha256: "b".repeat(64),
+          rawOutputDigest: "c".repeat(64),
+        }),
+      /evaluated_pending_audit/i,
+    );
+
+    const cyc = await runRsiVerificationCycle(store, "cand-audit-sec", {
+      worktreeRoot: repo,
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    const ch = cyc.auditChallenge;
+    assert.ok(ch && ch.token.startsWith("v1."));
+
+    // Signing secret must never leak into candidate metadata or RSI overview
+    const ovStr = JSON.stringify(getRsiOverview(store, { repoRoot: repo }));
+    assert.equal(ovStr.includes(ch.token), false, "raw challenge token must not leak into overview metadata");
+
+    // Omitted modelExecuted rejected on JS, HTTP, and MCP
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          challengeToken: ch.token,
+          commitSha: ch.commitSha,
+          diffSha256: ch.diffSha256,
+          rawOutputDigest: "3".repeat(64),
+        }),
+      /modelExecuted: true/i,
+    );
+    await assert.rejects(
+      () =>
+        handler("overdrive_rsi_audit", {
+          candidateId: "cand-audit-sec",
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          challengeToken: ch.token,
+          commitSha: ch.commitSha,
+          diffSha256: ch.diffSha256,
+          rawOutputDigest: "3".repeat(64),
+        }),
+      /modelExecuted: true/i,
+    );
+    const httpNoModelExec = await fetch(`${srv.origin}/api/rsi/candidates/cand-audit-sec/audit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({
+        auditorFamily: "openai",
+        auditorModel: "gpt-6-astra",
+        verdict: "approve",
+        challengeToken: ch.token,
+        commitSha: ch.commitSha,
+        diffSha256: ch.diffSha256,
+        rawOutputDigest: "3".repeat(64),
+      }),
+    });
+    assert.equal(httpNoModelExec.status, 400);
+
+    // Forged challengeToken rejected
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: `${ch.token.slice(0, -4)}ffff`,
+          commitSha: ch.commitSha,
+          diffSha256: ch.diffSha256,
+          rawOutputDigest: "3".repeat(64),
+        }),
+      /challengeToken/i,
+    );
+
+    // Wrong commitSha & wrong diffSha256 rejected
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: ch.token,
+          commitSha: "f".repeat(40),
+          diffSha256: ch.diffSha256,
+          rawOutputDigest: "3".repeat(64),
+        }),
+      /commitSha/i,
+    );
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: ch.token,
+          commitSha: ch.commitSha,
+          diffSha256: "0".repeat(64),
+          rawOutputDigest: "3".repeat(64),
+        }),
+      /diffSha256/i,
+    );
+
+    // Mixed-case same-family auditor rejected
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "GOOGLE",
+          auditorModel: "gemini-4-hydrogen",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: ch.token,
+          commitSha: ch.commitSha,
+          diffSha256: ch.diffSha256,
+          rawOutputDigest: "3".repeat(64),
+        }),
+      /Cross-family audit requires/i,
+    );
+
+    // Missing rawOutputDigest rejected
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: ch.token,
+          commitSha: ch.commitSha,
+          diffSha256: ch.diffSha256,
+        }),
+      /rawOutputDigest/i,
+    );
+
+    // Valid challenge-bound submission succeeds once, then REPLAY of same token MUST fail!
+    const goodReceipt = await submitRsiAuditReceipt(store, "cand-audit-sec", {
+      auditorFamily: "OpenAI",
+      auditorModel: "gpt-6-astra",
+      verdict: "approve",
+      modelExecuted: true,
+      challengeToken: ch.token,
+      commitSha: ch.commitSha,
+      diffSha256: ch.diffSha256,
+      rawOutputDigest: "4".repeat(64),
+    });
+    assert.equal(goodReceipt.ok, true);
+    assert.equal(goodReceipt.candidate.audit.auditorFamily, "openai");
+
+    // Force status back to evaluated_pending_audit to prove consumed challenge cannot be replayed!
+    store.upsertRsiCandidate({ ...store.getRsiCandidate("cand-audit-sec"), status: "evaluated_pending_audit" });
+    await assert.rejects(
+      () =>
+        submitRsiAuditReceipt(store, "cand-audit-sec", {
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: ch.token,
+          commitSha: ch.commitSha,
+          diffSha256: ch.diffSha256,
+          rawOutputDigest: "4".repeat(64),
+        }),
+      /consumed|replayed/i,
+    );
+
+    // 4. Local cross-family fleet CLI fallback when connect-anything is absent + negated prose fails closed
+    const negProseCycle = await runRsiVerificationCycle(store, "cand-audit-sec", {
+      worktreeRoot: repo,
+      runCrossFamilyAudit: true,
+      connectAnythingPath: path.join(repo, "nonexistent-connect-anything.mjs"),
+      fleet: { harnesses: { codex: { installed: true, family: "openai" } } },
+      localCliRunner: async () => ({ status: 0, stdout: "Do not APPROVE this patch!", stderr: "" }),
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(negProseCycle.readyToPromote, false);
+    assert.equal(negProseCycle.candidate.status, "evaluated_pending_audit");
+
+    let localPromptSeen = "";
+    const localCliCycle = await runRsiVerificationCycle(store, "cand-audit-sec", {
+      worktreeRoot: repo,
+      runCrossFamilyAudit: true,
+      connectAnythingPath: path.join(repo, "nonexistent-connect-anything.mjs"),
+      fleet: { harnesses: { codex: { installed: true, family: "openai" } } },
+      localCliRunner: async ({ cli, prompt, commitSha, challengeNonce }) => {
+        localPromptSeen = prompt;
+        assert.equal(cli.id, "codex");
+        return {
+          status: 0,
+          stdout: JSON.stringify({ verdict: "approve", notes: "Local codex CLI approved", commitSha, challengeNonce }),
+          stderr: "",
+        };
+      },
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(localCliCycle.readyToPromote, true);
+    assert.equal(localCliCycle.candidate.status, "audited");
+    assert.equal(localCliCycle.candidate.audit.auditKind, "local_fleet_cli_model");
+    assert.equal(localCliCycle.candidate.audit.auditorFamily, "openai");
+    assert.ok(localPromptSeen.includes(localCliCycle.candidate.audit.commitSha));
+    assert.ok(localPromptSeen.includes(localCliCycle.candidate.audit.diffSha256));
   });
 });

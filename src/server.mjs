@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { listAdhdSessions, readAdhdSessionDetail, buildEscalationPacket, submitToAdhdLoopback, planPodTournament } from "./adhd-bridge.mjs";
+import { getPodTournamentStatus, runPodTournament } from "./pod-tournament.mjs";
+import { extractTopologyFromAdhdSession } from "./topology-extractor.mjs";
 import { mergeTeamBriefIntoPool, readAccountPool, readTeamBrief, selectAssistantForRole } from "./assistants.mjs";
 import { seedShowcaseMission } from "./demo.mjs";
 import { collectLaneDiff } from "./diff.mjs";
@@ -265,9 +267,18 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         return send(200, { schemaVersion: SCHEMA_VERSION, ok: true, role, brief, pool, selection });
       }
 
+      if (req.method === "GET") {
+        const podRunMatch = url.pathname.match(/^\/api\/adhd\/pod-runs\/([^/]+)$/);
+        if (podRunMatch) {
+          const runId = decodeURIComponent(podRunMatch[1]);
+          return send(200, getPodTournamentStatus(store, runId));
+        }
+      }
+
       if (req.method === "GET" && url.pathname.startsWith("/api/adhd/")) {
         const sid = decodeURIComponent(url.pathname.slice("/api/adhd/".length));
-        const detail = readAdhdSessionDetail(sid);
+        const includeFull = parseStrictBool(url.searchParams.get("includeFull"), false);
+        const detail = readAdhdSessionDetail(sid, { includeFull });
         return detail ? send(200, detail) : send(404, { error: "ADHD session not found" });
       }
 
@@ -393,12 +404,38 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         return send(200, { ok: true, plan });
       }
 
+      if (url.pathname === "/api/adhd/pod-run") {
+        const out = await runPodTournament(store, {
+          ...(body.tournamentId ? { tournamentId: body.tournamentId } : {}),
+          adhdOrigin: body.adhdOrigin,
+          ...(body.goal !== undefined ? { goal: body.goal } : {}),
+          ...(body.contextSummary !== undefined ? { contextSummary: body.contextSummary } : {}),
+          ...(Number.isFinite(body.totalThinkers) ? { totalThinkers: Math.trunc(body.totalThinkers) } : {}),
+          ...(Number.isFinite(body.podSize) ? { podSize: Math.trunc(body.podSize) } : {}),
+          ...(body.activeHarness !== undefined ? { activeHarness: body.activeHarness } : {}),
+          ...(Number.isFinite(body.pollIntervalMs) ? { pollIntervalMs: body.pollIntervalMs } : {}),
+          ...(Number.isFinite(body.timeoutMs) ? { timeoutMs: body.timeoutMs } : {}),
+          ...(Number.isFinite(body.maxSeedBytes) ? { maxSeedBytes: body.maxSeedBytes } : {}),
+          ...(body.adhdDataDir ? { adhdDataDirOverride: body.adhdDataDir } : {}),
+          fleet: body.fleet || fleetOverride || detectFleet(),
+        });
+        return send(out.ok ? 200 : 400, out);
+      }
+
+      if (url.pathname === "/api/adhd/pod-extract") {
+        const out = extractTopologyFromAdhdSession(body.sessionId, {
+          ...(body.dataDir ? { dataDir: body.dataDir } : {}),
+        });
+        return send(out.ok ? 200 : 400, out);
+      }
+
       if (url.pathname === "/api/rsi/cycle") {
         if (!body.candidateId) {
           return send(400, { ok: false, error: "candidateId is required." });
         }
         const out = await runRsiVerificationCycle(store, body.candidateId, {
           worktreeRoot: body.worktreeRoot || REPO_ROOT,
+          sourceBranch: body.sourceBranch || null,
           touchesFiles: Array.isArray(body.touchesFiles) ? body.touchesFiles : [],
           proposerFamily: body.proposerFamily || null,
           auditorFamily: body.auditorFamily || null,
@@ -418,7 +455,11 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
           verdict: body.verdict,
           notes: body.notes || "",
           receiptRef: body.receiptRef || null,
-          modelExecuted: parseStrictBool(body.modelExecuted, true),
+          modelExecuted: body.modelExecuted === true,
+          challengeToken: body.challengeToken || null,
+          commitSha: body.commitSha || null,
+          diffSha256: body.diffSha256 || null,
+          rawOutputDigest: body.rawOutputDigest || null,
           ...(body.auditKind ? { auditKind: body.auditKind } : {}),
           missionId: body.missionId || null,
         });
@@ -428,10 +469,15 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
       const rsiPromoteMatch = url.pathname.match(/^\/api\/rsi\/candidates\/([^/]+)\/promote$/);
       if (rsiPromoteMatch) {
         const candidateId = decodeURIComponent(rsiPromoteMatch[1]);
+        if (body.prePromoteCommit !== undefined && body.prePromoteCommit !== null && String(body.prePromoteCommit).trim() !== "") {
+          return send(400, {
+            ok: false,
+            error: "Caller-supplied prePromoteCommit is forbidden; promotion always pins git HEAD from repoRoot.",
+          });
+        }
         const out = await promoteRsiCandidate(store, candidateId, {
           humanApproved: parseStrictBool(body.humanApproved, false),
           repoRoot: body.repoRoot || REPO_ROOT,
-          prePromoteCommit: body.prePromoteCommit || null,
           applyGitMerge: parseStrictBool(body.applyGitMerge, false),
           sourceBranch: body.sourceBranch || null,
           missionId: body.missionId || null,

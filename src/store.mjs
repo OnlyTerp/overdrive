@@ -9,6 +9,7 @@ import { validateTopology, normalizeRelPattern } from "./partition.mjs";
 import { defaultDataDir } from "./paths.mjs";
 import { extractPrivateHoldoutFields, savePrivateHoldout, stripPrivateRatchetFields } from "./ratchet.mjs";
 import { detectFleet, resolveMissionRouting, ROUTING_MODES } from "./routing.mjs";
+import { POD_TOURNAMENT_DDL } from "./pod-tournament.mjs";
 import { RSI_TABLE_DDL } from "./rsi.mjs";
 import {
   EVENT_CAPS,
@@ -371,6 +372,7 @@ export class OverdriveStore extends EventEmitter {
 
   #ensureAdditiveSchema() {
     this.db.exec(RSI_TABLE_DDL);
+    this.db.exec(POD_TOURNAMENT_DDL);
     const ensureColumns = (table, cols) => {
       const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
       for (const [name, ddl] of cols) {
@@ -1540,5 +1542,80 @@ export class OverdriveStore extends EventEmitter {
       note: r.note || null,
       createdAt: r.created_at,
     }));
+  }
+
+  #hydratePodTournamentRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      goal: row.goal,
+      mode: row.mode,
+      status: row.status,
+      adhdOrigin: row.adhd_origin,
+      plan: safeJsonParse(row.plan_json, null),
+      pass1Sessions: safeJsonParse(row.pass1_sessions_json, []),
+      pass2SessionId: row.pass2_session_id || null,
+      mergedSeedPath: row.merged_seed_path || null,
+      divergenceSummary: safeJsonParse(row.divergence_summary_json, null),
+      topology: safeJsonParse(row.topology_json, null),
+      error: row.error || null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  upsertPodTournament(t) {
+    const now = iso();
+    this.db
+      .prepare(
+        `INSERT INTO pod_tournaments(
+          id, goal, mode, status, adhd_origin, plan_json, pass1_sessions_json,
+          pass2_session_id, merged_seed_path, divergence_summary_json, topology_json, error,
+          created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          goal=excluded.goal,
+          mode=excluded.mode,
+          status=excluded.status,
+          adhd_origin=excluded.adhd_origin,
+          plan_json=excluded.plan_json,
+          pass1_sessions_json=excluded.pass1_sessions_json,
+          pass2_session_id=excluded.pass2_session_id,
+          merged_seed_path=excluded.merged_seed_path,
+          divergence_summary_json=excluded.divergence_summary_json,
+          topology_json=excluded.topology_json,
+          error=excluded.error,
+          updated_at=excluded.updated_at`,
+      )
+      .run(
+        t.id,
+        t.goal,
+        t.mode,
+        t.status,
+        t.adhdOrigin,
+        JSON.stringify(t.plan || {}),
+        JSON.stringify(t.pass1Sessions || []),
+        t.pass2SessionId || null,
+        t.mergedSeedPath || null,
+        t.divergenceSummary ? JSON.stringify(t.divergenceSummary) : null,
+        t.topology ? JSON.stringify(t.topology) : null,
+        t.error || null,
+        t.createdAt || now,
+        t.updatedAt || now,
+      );
+    return this.getPodTournament(t.id);
+  }
+
+  getPodTournament(id) {
+    const row = this.db.prepare("SELECT * FROM pod_tournaments WHERE id=?").get(id);
+    return this.#hydratePodTournamentRow(row);
+  }
+
+  listPodTournaments(limit = 25) {
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 25)));
+    return this.db
+      .prepare("SELECT * FROM pod_tournaments ORDER BY updated_at DESC LIMIT ?")
+      .all(safeLimit)
+      .map((r) => this.#hydratePodTournamentRow(r));
   }
 }

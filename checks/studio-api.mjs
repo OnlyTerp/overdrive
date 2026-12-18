@@ -341,6 +341,10 @@ describe("Overdrive Studio v0.2.0 HTTP API & security gate (g3)", () => {
           auditorModel: "gpt-6-astra",
           verdict: "approve",
           modelExecuted: true,
+          challengeToken: cycJson.auditChallenge.token,
+          commitSha: cycJson.auditChallenge.commitSha,
+          diffSha256: cycJson.auditChallenge.diffSha256,
+          rawOutputDigest: "a".repeat(64),
           receiptRef: `studio-api-${cid}`,
         }),
       });
@@ -348,6 +352,25 @@ describe("Overdrive Studio v0.2.0 HTTP API & security gate (g3)", () => {
       const audJson = await aud.json();
       assert.equal(audJson.candidate.status, "audited");
     }
+
+    // Negative controls on HTTP audit & promote hardening
+    const unchallengedAudit = await fetch(`${srv.origin}/api/rsi/candidates/${encodeURIComponent(selfCand.id)}/audit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({
+        auditorFamily: "openai",
+        auditorModel: "gpt-6-astra",
+        verdict: "approve",
+      }),
+    });
+    assert.equal(unchallengedAudit.status, 400);
+
+    const spoofPrePromote = await fetch(`${srv.origin}/api/rsi/candidates/${encodeURIComponent(selfCand.id)}/promote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({ repoRoot: REPO_ROOT, prePromoteCommit: "deadbeef" }),
+    });
+    assert.equal(spoofPrePromote.status, 400);
 
     const podRes = await fetch(`${srv.origin}/api/adhd/pod-plan`, {
       method: "POST",

@@ -168,6 +168,9 @@ export const ROUTES = Object.freeze({
   stream: (token) => `/api/stream?token=${encodeURIComponent(token || "")}`,
   adhd: (id) => `/api/adhd/${encodeURIComponent(id)}`,
   adhdPodPlan: () => "/api/adhd/pod-plan",
+  adhdPodRun: () => "/api/adhd/pod-run",
+  adhdPodStatus: (id) => `/api/adhd/pod-runs/${encodeURIComponent(id)}`,
+  adhdPodExtract: () => "/api/adhd/pod-extract",
   assistants: (q = {}) => {
     const params = new URLSearchParams();
     if (q?.role) params.set("role", String(q.role));
@@ -342,6 +345,7 @@ function isFiniteNum(v) {
 }
 
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const METRIC_KEY_RE = /^[a-zA-Z0-9_.-]+$/;
 const ISO_TZ_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const RATCHET_OPS = new Set([">=", "<=", "==", "delta>=", "delta<="]);
@@ -582,7 +586,7 @@ const RSI_STATUS_SET = new Set([
   "rolled_back",
 ]);
 
-export function validateRsiCandidate(c) {
+export function validateRsiCandidate(c, { strictAudit = false } = {}) {
   const errors = [];
   if (!isPlainObject(c)) return resultFromErrors(["rsiCandidate must be object"]);
   if (!isNonEmptyString(c.id)) errors.push("rsiCandidate.id required");
@@ -627,11 +631,34 @@ export function validateRsiCandidate(c) {
       errors.push("promoted candidate must not regress candidateScore below baselineScore");
     }
     if (!isPlainObject(c.audit) || c.audit.verdict !== "approve") {
-      errors.push("promoted candidate requires passing audit.verdict === \"approve\"");
-    } else if (c.audit.modelExecuted === false || c.audit.auditKind === "deterministic_local_gate") {
-      errors.push("promoted candidate cannot rely on deterministic_local_gate without executed cross-family audit");
-    } else if (c.proposer?.family && c.audit.auditorFamily && c.audit.auditorFamily === c.proposer.family) {
-      errors.push("promoted candidate requires cross-family audit (auditorFamily !== proposer.family)");
+      errors.push('promoted candidate requires passing audit.verdict === "approve"');
+    } else {
+      const propFam = typeof c.proposer?.family === "string" ? c.proposer.family.trim().toLowerCase() : "";
+      const audFam = typeof c.audit.auditorFamily === "string" ? c.audit.auditorFamily.trim().toLowerCase() : "";
+      if (c.audit.auditKind === "deterministic_local_gate") {
+        errors.push("promoted candidate cannot rely on deterministic_local_gate without executed cross-family audit");
+      } else if (strictAudit ? c.audit.modelExecuted !== true : (c.audit.modelExecuted !== undefined && c.audit.modelExecuted !== true)) {
+        errors.push("promoted candidate requires executed cross-family audit (audit.modelExecuted === true)");
+      }
+      if (!propFam || !audFam) {
+        errors.push("promoted candidate requires non-empty proposer.family and audit.auditorFamily");
+      } else if (audFam === propFam) {
+        errors.push("promoted candidate requires cross-family audit (auditorFamily !== proposer.family)");
+      }
+      if (c.audit.commitSha !== undefined && c.audit.commitSha !== null && !HEX_SHA_RE.test(String(c.audit.commitSha))) {
+        errors.push("audit.commitSha must be a valid hex commit SHA");
+      }
+      if (c.audit.diffSha256 !== undefined && c.audit.diffSha256 !== null && !SHA256_HEX_RE.test(String(c.audit.diffSha256))) {
+        errors.push("audit.diffSha256 must be a valid 64-hex SHA-256 digest");
+      }
+      if (strictAudit) {
+        if (!isNonEmptyString(c.audit.commitSha) || !HEX_SHA_RE.test(String(c.audit.commitSha))) {
+          errors.push("strict promoted candidate requires bound audit.commitSha");
+        }
+        if (!isNonEmptyString(c.audit.diffSha256) || !SHA256_HEX_RE.test(String(c.audit.diffSha256))) {
+          errors.push("strict promoted candidate requires bound audit.diffSha256");
+        }
+      }
     }
   }
   return resultFromErrors(errors);
