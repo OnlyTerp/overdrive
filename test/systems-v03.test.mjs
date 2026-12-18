@@ -15,14 +15,19 @@ import { acquireSlot, isPidAlive, runWithCompute, withSlot } from "../src/comput
 import { integrateMission } from "../src/integrate.mjs";
 import { createToolHandler } from "../src/mcp.mjs";
 import {
+  clearPrivateHoldouts,
   evaluateHoldoutChecks,
   evaluateRatchet,
   extractOverdriveMetrics,
   loadPrivateHoldout,
+  makeExtractedHoldoutRef,
+  PRIVATE_HOLDOUT_REF_RE,
   privateHoldoutPath,
+  replacePrivateHoldouts,
   savePrivateHoldout,
 } from "../src/ratchet.mjs";
 import { detectFleet, resolveMissionRouting } from "../src/routing.mjs";
+import { startStudioServer } from "../src/server.mjs";
 import {
   ANCHOR_ERRORS,
   mergeRegions,
@@ -31,6 +36,7 @@ import {
   verifyLaneRegionContainment,
 } from "../src/seam.mjs";
 import { OverdriveStore } from "../src/store.mjs";
+import { extractTopologyFromText } from "../src/topology-extractor.mjs";
 import { validateRatchetResult, validateRatchetSpec } from "../src/ui-contracts.mjs";
 import {
   auditAndVerifyLane,
@@ -897,10 +903,15 @@ describe("v0.3.0 atomic integrateMission (-integrate, seam merge, holdouts & neg
     });
 
     const handler = createToolHandler(store);
-    // Partial gateId run with promoteToRepoRoot: true must fail because g2 is still pending
-    const badPartial = await handler("overdrive_integrate", { missionId: m.id, laneIds: ["lane-a"], gateId: "g1", promoteToRepoRoot: true });
-    assert.equal(badPartial.ok, false);
-    assert.match(badPartial.error, /UNVERIFIED_GATES/);
+    // Partial gateId run with promoteToRepoRoot: true (full lanes) must fail because g2 is still pending
+    const badPartialGate = await handler("overdrive_integrate", { missionId: m.id, gateId: "g1", promoteToRepoRoot: true });
+    assert.equal(badPartialGate.ok, false);
+    assert.match(badPartialGate.error, /UNVERIFIED_GATES/);
+
+    // Explicit promoteToRepoRoot: true on partial laneIds must fail closed with PARTIAL_PROMOTION_BLOCKED
+    const badPartialLane = await handler("overdrive_integrate", { missionId: m.id, laneIds: ["lane-a"], gateId: "g1", promoteToRepoRoot: true });
+    assert.equal(badPartialLane.ok, false);
+    assert.match(badPartialLane.error, /PARTIAL_PROMOTION_BLOCKED/);
 
     // Partial laneIds + gateId with promoteToRepoRoot: false succeeds, evaluates mission holdout cleanly, and strips private fields
     const partial = await handler("overdrive_integrate", {
@@ -1099,13 +1110,17 @@ describe("v0.3.0 atomic integrateMission (-integrate, seam merge, holdouts & neg
     assert.equal(badGate.result.ok, false);
     assert.match(badGate.result.violation, /^METRIC_REGRESSION:/);
 
-    // Gate ratchet pass when threshold satisfied
+    // Gate ratchet pass when threshold satisfied (diagnostic only: never marks mission completed or deletes worktrees)
     const okGate = runMissionGate(store, m.id, "g-ratchet", {
       ratchet: { metrics: [{ name: "parity", baseline: 85, op: ">=", maxRegression: 0 }] },
       cleanupAfterPass: true,
     });
     assert.equal(okGate.result.ok, true);
-    assert.equal(okGate.mission.state, "completed");
+    assert.equal(okGate.result.unintegrated, true);
+    assert.equal(okGate.cleanupSkippedReason, "unintegrated_gate_only");
+    assert.notEqual(okGate.mission.state, "completed");
+    assert.equal(existsSync(wtA), true);
+    cleanupWorktrees(store, m.id);
     assert.equal(existsSync(wtA), false);
   });
 });
@@ -1545,16 +1560,32 @@ describe("Wave 3 P1 Hardening: Stage 6 integrateMission dry-run/partial safety, 
     assert.match(stalePartialGate.error, /UNVERIFIED_GATES.*g2/);
     assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
 
-    // 3. Partial lane merge (laneIds: ["lane-a"], cleanupWorktrees: true) MUST NOT mark mission completed or destroy lane-b worktree!
-    const partialPromote = await integrateMission(store, m.id, {
+    // 3. Partial lane merge: explicit promoteToRepoRoot: true MUST fail closed with PARTIAL_PROMOTION_BLOCKED;
+    //    omitted promoteToRepoRoot defaults to dry-run and leaves HEAD untouched so later full promotion fast-forwards cleanly!
+    const blockedPartial = await integrateMission(store, m.id, {
       laneIds: ["lane-a"],
       promoteToRepoRoot: true,
       cleanupWorktrees: true,
     });
-    assert.equal(partialPromote.ok, true, partialPromote.error);
-    assert.equal(partialPromote.partial, true);
-    assert.equal(partialPromote.missionCompleted, false);
-    assert.equal(partialPromote.laneWorktreesCleanupSkippedReason, "partial_lane_integration");
+    assert.equal(blockedPartial.ok, false);
+    assert.equal(blockedPartial.fastForwarded, false);
+    assert.match(blockedPartial.error, /PARTIAL_PROMOTION_BLOCKED/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    assert.notEqual(store.getMission(m.id).state, "completed");
+    assert.equal(existsSync(wtA), true);
+    assert.equal(existsSync(wtB), true);
+
+    const partialDryRun = await integrateMission(store, m.id, {
+      laneIds: ["lane-a"],
+      cleanupWorktrees: true,
+    });
+    assert.equal(partialDryRun.ok, true, partialDryRun.error);
+    assert.equal(partialDryRun.partial, true);
+    assert.equal(partialDryRun.dryRun, true);
+    assert.equal(partialDryRun.fastForwarded, false);
+    assert.equal(partialDryRun.missionCompleted, false);
+    assert.equal(partialDryRun.laneWorktreesCleanupSkippedReason, "dry_run_not_promoted");
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
     assert.notEqual(store.getMission(m.id).state, "completed", "partial lane merge must NOT mark mission completed");
     assert.equal(existsSync(wtA), true, "partial merge must NOT destroy lane-a worktree");
     assert.equal(existsSync(wtB), true, "partial merge must NOT destroy unintegrated lane-b worktree");
@@ -1586,5 +1617,427 @@ describe("Wave 3 P1 Hardening: Stage 6 integrateMission dry-run/partial safety, 
 
     cleanupWorktrees(store, m.id);
     cleanupWorktrees(store, m2.id);
+  });
+});
+
+describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial promotion wedge & planning holdout isolation (d950754b + f60bae49)", () => {
+  it("d950754b: runMissionGate, MCP overdrive_gate, and HTTP /run-gate never complete missions or delete worktrees; partial integrate defaults dry-run, blocks explicit promote, and never wedges full promotion", async () => {
+    const repo = initMonolithRepo();
+    writeFileSync(path.join(repo, "src", "core", "calc.mjs"), "export const score = () => 1;\n", "utf8");
+    writeFileSync(path.join(repo, "src", "ui", "badge.mjs"), "export const badge = () => 'base';\n", "utf8");
+    runGit(repo, "add", "src/core/calc.mjs", "src/ui/badge.mjs");
+    runGit(repo, "commit", "-m", "seed wave4 stage6 files");
+    const initialHead = runGit(repo, "rev-parse", "HEAD").stdout.trim();
+
+    const dataDir = makeTempDir("w4-s6-data");
+    const wtBase = makeTempDir("w4-s6-wt");
+    const lockDir = makeTempDir("w4-s6-locks");
+    const privDir = makeTempDir("w4-s6-priv");
+    const scratchBase = makeTempDir("w4-s6-scratch");
+    setTempEnv("OVERDRIVE_WT_ROOT", wtBase);
+    setTempEnv("OVERDRIVE_LOCK_DIR", lockDir);
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+    setTempEnv("OVERDRIVE_SCRATCH_DIR_BASE", scratchBase);
+    setTempEnv("OVERDRIVE_DISABLE_AIPC", "1");
+
+    const store = new OverdriveStore(dataDir);
+    const srv = await startStudioServer(store, { port: 0, fixedPort: false });
+    cleanupFns.push(async () => {
+      await srv.close();
+      store.close();
+    });
+    const mcpHandler = createToolHandler(store);
+
+    const m = store.createMission({ title: "Wave 4 Stage 6 Safety", goal: "No dropped worktrees or FF wedge", repoRoot: repo });
+    const planOut = store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        { id: "lane-a", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -e \"console.log('A_OK')\"" },
+        { id: "lane-b", ownedGlobs: ["src/ui/**"], offload: "local", verifyCmd: "node -e \"console.log('B_OK')\"" },
+      ],
+      gates: [
+        {
+          id: "g1",
+          title: "Primary gate with private holdout",
+          cmd: "node -e \"console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({score:100}))\"",
+          offload: "local",
+          required: true,
+          ratchet: {
+            metrics: [{ name: "score", baseline: 90, op: ">=", maxRegression: 0 }],
+            holdoutCmd: "node -e \"process.exit(1)\"",
+          },
+        },
+      ],
+    });
+    assert.equal(planOut.ok, true);
+    store.freezeContracts(m.id);
+    const { mission: swarming } = provisionWorktrees(store, m.id);
+    const wtA = swarming.lanes.find((l) => l.id === "lane-a").worktreePath;
+    const wtB = swarming.lanes.find((l) => l.id === "lane-b").worktreePath;
+
+    writeFileSync(path.join(wtA, "src", "core", "calc.mjs"), "export const score = () => 42;\n", "utf8");
+    runGit(wtA, "add", "src/core/calc.mjs");
+    runGit(wtA, "commit", "-m", "lane-a work");
+
+    writeFileSync(path.join(wtB, "src", "ui", "badge.mjs"), "export const badge = () => 'wave4';\n", "utf8");
+    runGit(wtB, "add", "src/ui/badge.mjs");
+    runGit(wtB, "commit", "-m", "lane-b work");
+
+    assert.equal(auditAndVerifyLane(store, m.id, "lane-a").result.ok, true);
+    assert.equal(auditAndVerifyLane(store, m.id, "lane-b").result.ok, true);
+
+    // 1. Direct runMissionGate with cleanupAfterPass: true and failing private holdout (gate:g1):
+    //    MUST NOT mark mission completed and MUST preserve both lane worktrees!
+    const directGate = runMissionGate(store, m.id, "g1", { cleanupAfterPass: true });
+    assert.equal(directGate.result.ok, true);
+    assert.equal(directGate.result.unintegrated, true);
+    assert.equal(directGate.cleanupSkippedReason, "unintegrated_gate_only");
+    assert.notEqual(store.getMission(m.id).state, "completed");
+    assert.equal(existsSync(wtA), true);
+    assert.equal(existsSync(wtB), true);
+
+    // 2. MCP overdrive_gate (both single gateId and all-gates loop) with cleanupWorktrees: true:
+    //    MUST NOT mark completed or destroy lane worktrees!
+    const mcpGateSingle = await mcpHandler("overdrive_gate", { missionId: m.id, gateId: "g1", cleanupWorktrees: true });
+    assert.equal(mcpGateSingle.result.unintegrated, true);
+    assert.equal(mcpGateSingle.cleanupSkippedReason, "unintegrated_gate_only");
+    assert.notEqual(store.getMission(m.id).state, "completed");
+    assert.equal(existsSync(wtA), true);
+    assert.equal(existsSync(wtB), true);
+
+    const mcpGateAll = await mcpHandler("overdrive_gate", { missionId: m.id, cleanupWorktrees: true });
+    assert.equal(mcpGateAll.cleanupSkippedReason, "unintegrated_gate_only");
+    assert.equal(mcpGateAll.results[0].unintegrated, true);
+    assert.notEqual(store.getMission(m.id).state, "completed");
+    assert.equal(existsSync(wtA), true);
+    assert.equal(existsSync(wtB), true);
+
+    // 3. HTTP POST /api/missions/:id/run-gate with cleanupWorktrees: true:
+    //    MUST NOT mark completed or destroy lane worktrees!
+    const httpGateRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/run-gate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({ gateId: "g1", cleanupWorktrees: true }),
+    });
+    assert.equal(httpGateRes.status, 200);
+    const httpGateJson = await httpGateRes.json();
+    assert.equal(httpGateJson.result.unintegrated, true);
+    assert.equal(httpGateJson.cleanupSkippedReason, "unintegrated_gate_only");
+    assert.notEqual(store.getMission(m.id).state, "completed");
+    assert.equal(existsSync(wtA), true);
+    assert.equal(existsSync(wtB), true);
+
+    // Negative control: integrateMission catches the failing private holdout and refuses promotion!
+    const failHoldoutInt = await integrateMission(store, m.id);
+    assert.equal(failHoldoutInt.ok, false);
+    assert.equal(failHoldoutInt.fastForwarded, false);
+    assert.match(failHoldoutInt.error, /HOLDOUT_FAILED/i);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // Replace failing gate:g1 holdout with a passing holdout to test partial vs full integration!
+    replacePrivateHoldouts(m.id, { "gate:g1": { holdoutCmd: "node -e \"process.exit(0)\"" } }, privDir);
+
+    // 4. Partial laneIds via MCP overdrive_integrate & HTTP /integrate with omitted promoteToRepoRoot -> defaults to dry-run!
+    const mcpPartialDry = await mcpHandler("overdrive_integrate", {
+      missionId: m.id,
+      laneIds: ["lane-a"],
+    });
+    assert.equal(mcpPartialDry.ok, true, mcpPartialDry.error);
+    assert.equal(mcpPartialDry.partial, true);
+    assert.equal(mcpPartialDry.dryRun, true);
+    assert.equal(mcpPartialDry.fastForwarded, false);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    const httpPartialDryRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/integrate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({ laneIds: ["lane-a"] }),
+    });
+    assert.equal(httpPartialDryRes.status, 200);
+    const httpPartialDryJson = await httpPartialDryRes.json();
+    assert.equal(httpPartialDryJson.ok, true);
+    assert.equal(httpPartialDryJson.partial, true);
+    assert.equal(httpPartialDryJson.dryRun, true);
+    assert.equal(httpPartialDryJson.fastForwarded, false);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 5. Explicit promoteToRepoRoot: true on partial laneIds -> fails closed with PARTIAL_PROMOTION_BLOCKED across JS, MCP, and HTTP!
+    const httpPartialBlockedRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/integrate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({ laneIds: ["lane-a"], promoteToRepoRoot: true }),
+    });
+    assert.equal(httpPartialBlockedRes.status, 400);
+    const httpPartialBlockedJson = await httpPartialBlockedRes.json();
+    assert.equal(httpPartialBlockedJson.ok, false);
+    assert.match(httpPartialBlockedJson.error, /PARTIAL_PROMOTION_BLOCKED/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    const mcpPartialBlocked = await mcpHandler("overdrive_integrate", {
+      missionId: m.id,
+      laneIds: ["lane-a"],
+      promoteToRepoRoot: true,
+    });
+    assert.equal(mcpPartialBlocked.ok, false);
+    assert.match(mcpPartialBlocked.error, /PARTIAL_PROMOTION_BLOCKED/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 6. Full integration for ["lane-a", "lane-b"] succeeds cleanly without FF_ONLY_FAILED, marks completed, and cleans up worktrees!
+    const fullPromote = await integrateMission(store, m.id, {
+      laneIds: ["lane-a", "lane-b"],
+      cleanupWorktrees: true,
+    });
+    assert.equal(fullPromote.ok, true, fullPromote.error);
+    assert.equal(fullPromote.partial, false);
+    assert.equal(fullPromote.dryRun, false);
+    assert.equal(fullPromote.fastForwarded, true);
+    assert.equal(fullPromote.missionCompleted, true);
+    assert.equal(store.getMission(m.id).state, "completed");
+    assert.equal(existsSync(wtA), false);
+    assert.equal(existsSync(wtB), false);
+    assert.match(readFileSync(path.join(repo, "src", "core", "calc.mjs"), "utf8"), /42/);
+    assert.match(readFileSync(path.join(repo, "src", "ui", "badge.mjs"), "utf8"), /wave4/);
+  });
+
+  it("f60bae49: rejects HTTP privateDir injection, enforces git-repo containment, blocks cross-mission/missing/invalid privateHoldoutRef, and clears stale holdouts atomically on re-plan", async () => {
+    const repo = initMonolithRepo();
+    const dataDir = makeTempDir("w4-plan-data");
+    const privDir = makeTempDir("w4-plan-priv");
+    const wtBase = makeTempDir("w4-plan-wt");
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+    setTempEnv("OVERDRIVE_WT_ROOT", wtBase);
+    setTempEnv("OVERDRIVE_DISABLE_AIPC", "1");
+
+    const store = new OverdriveStore(dataDir);
+    const srv = await startStudioServer(store, { port: 0, fixedPort: false });
+    cleanupFns.push(async () => {
+      await srv.close();
+      store.close();
+    });
+    const mcpHandler = createToolHandler(store);
+
+    const mA = store.createMission({ title: "Mission A Secret Holdouts", goal: "Owner mission", repoRoot: repo });
+    const planA = store.planMission(mA.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          ownedGlobs: ["src/core/**"],
+          verifyCmd: "node -v",
+          ratchet: {
+            metrics: [{ name: "score", baseline: 90, op: ">=" }],
+            holdoutCmd: "node secret_mission_a.mjs",
+          },
+        },
+        {
+          id: "ui",
+          ownedGlobs: ["src/ui/**"],
+          verifyCmd: "node -v",
+          ratchet: {
+            metrics: [{ name: "ui_score", baseline: 80, op: ">=" }],
+            holdoutCmd: "node secret_ui_a.mjs",
+          },
+        },
+      ],
+      gates: [
+        {
+          id: "g1",
+          cmd: "node -v",
+          ratchet: { holdoutCmd: "node secret_gate_a.mjs" },
+        },
+      ],
+    });
+    assert.equal(planA.ok, true);
+    const mAHoldoutFile = privateHoldoutPath(mA.id, privDir);
+    assert.equal(existsSync(mAHoldoutFile), true);
+
+    const mB = store.createMission({ title: "Mission B Untrusted", goal: "Must stay isolated", repoRoot: repo });
+
+    // 1. Negative control: HTTP POST /api/missions/:id/plan with privateDir -> HTTP 400 and ZERO files written inside repo!
+    const injectedDir = path.join(repo, "leaked-holdouts");
+    const httpPlanInject = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(mB.id)}/plan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({
+        sharedContracts: [{ path: "src/contracts.mjs" }],
+        lanes: [
+          {
+            id: "core",
+            ownedGlobs: ["src/core/**"],
+            verifyCmd: "node -v",
+            ratchet: { holdoutCmd: "node leak.mjs" },
+          },
+        ],
+        privateDir: injectedDir,
+      }),
+    });
+    assert.equal(httpPlanInject.status, 400);
+    const httpPlanInjectJson = await httpPlanInject.json();
+    assert.match(httpPlanInjectJson.error || "", /PRIVATE_DIR_FORBIDDEN/);
+    assert.equal(existsSync(injectedDir), false, "HTTP privateDir injection must write zero files");
+
+    // Also block privateDir on POST /api/missions and MCP overdrive_plan
+    const httpCreateInject = await fetch(`${srv.origin}/api/missions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({
+        title: "Injected Create",
+        goal: "Reject privateDir",
+        repoRoot: repo,
+        privateDir: injectedDir,
+      }),
+    });
+    assert.equal(httpCreateInject.status, 400);
+
+    await assert.rejects(
+      () =>
+        mcpHandler("overdrive_plan", {
+          missionId: mB.id,
+          lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+          privateDir: injectedDir,
+        }),
+      /PRIVATE_DIR_FORBIDDEN/,
+    );
+
+    // 2. Negative control: savePrivateHoldout & replacePrivateHoldouts throw when baseDir is inside a git repo OR git worktree!
+    assert.throws(
+      () => savePrivateHoldout(mB.id, "lane:core", { holdoutCmd: "node x.mjs" }, path.join(repo, "nested", "priv")),
+      (err) => err?.code === "PRIVATE_DIR_IN_GIT_REPO",
+    );
+    assert.throws(
+      () => replacePrivateHoldouts(mB.id, { "lane:core": { holdoutCmd: "node x.mjs" } }, repo),
+      (err) => err?.code === "PRIVATE_DIR_IN_GIT_REPO",
+    );
+    // Also test inside a provisioned git worktree (where .git is a file, not a directory!)
+    store.freezeContracts(mA.id);
+    const { mission: frozenA } = provisionWorktrees(store, mA.id);
+    const wtCoreA = frozenA.lanes.find((l) => l.id === "core").worktreePath;
+    assert.throws(
+      () => savePrivateHoldout(mB.id, "lane:core", { holdoutCmd: "node x.mjs" }, path.join(wtCoreA, "priv-sub")),
+      (err) => err?.code === "PRIVATE_DIR_IN_GIT_REPO",
+    );
+    cleanupWorktrees(store, mA.id);
+
+    // 3. Negative controls: cross-mission privateHoldoutRef, bad prefix, and missing pod-extract-* ref ALL fail closed!
+    const crossMissionPlan = store.planMission(mB.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      privateHoldoutRef: mA.id,
+      privateDir: privDir,
+    });
+    assert.equal(crossMissionPlan.ok, false);
+    assert.ok(crossMissionPlan.errors.some((e) => /INVALID_PRIVATE_HOLDOUT_REF/.test(e)));
+    assert.equal(loadPrivateHoldout(mB.id, null, privDir), null, "cross-mission holdout must NEVER be copied");
+
+    for (const badRef of ["extract-abc123", "tournament-1", "../escape", "pod-extract-bad/slash", ""]) {
+      const badRefOut = store.planMission(mB.id, {
+        sharedContracts: [{ path: "src/contracts.mjs" }],
+        lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+        privateHoldoutRef: badRef,
+        privateDir: privDir,
+      });
+      assert.equal(badRefOut.ok, false, `bad privateHoldoutRef "${badRef}" must fail closed`);
+    }
+
+    const missingRefOut = store.planMission(mB.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      privateHoldoutRef: "pod-extract-nonexistent-999",
+      privateDir: privDir,
+    });
+    assert.equal(missingRefOut.ok, false);
+    assert.ok(missingRefOut.errors.some((e) => /MISSING_PRIVATE_HOLDOUT_REF/.test(e)));
+
+    // 4. Negative controls: invalid imported holdout spec AND unscoped key outside planned topology fail closed!
+    replacePrivateHoldouts(
+      "pod-extract-bad-spec",
+      { "lane:core": { holdoutCmd: "", holdoutMetrics: "not-valid" } },
+      privDir,
+    );
+    const badSpecOut = store.planMission(mB.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      privateHoldoutRef: "pod-extract-bad-spec",
+      privateDir: privDir,
+    });
+    assert.equal(badSpecOut.ok, false);
+    assert.ok(badSpecOut.errors.some((e) => /INVALID_HOLDOUT_SPEC/.test(e)));
+    assert.equal(loadPrivateHoldout(mB.id, null, privDir), null);
+
+    replacePrivateHoldouts(
+      "pod-extract-bad-key",
+      { "lane:ghost-lane": { holdoutCmd: "node ok.mjs" } },
+      privDir,
+    );
+    const badKeyOut = store.planMission(mB.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      privateHoldoutRef: "pod-extract-bad-key",
+      privateDir: privDir,
+    });
+    assert.equal(badKeyOut.ok, false);
+    assert.ok(badKeyOut.errors.some((e) => /INVALID_HOLDOUT_KEY/.test(e)));
+    assert.equal(loadPrivateHoldout(mB.id, null, privDir), null);
+
+    // 5. Positive control: extracted topology emits pod-extract-* ref and plans cleanly, then re-planning atomically prunes & clears stale holdouts!
+    const extracted = extractTopologyFromText(
+      JSON.stringify({
+        sharedContracts: [{ path: "src/contracts.mjs" }],
+        lanes: [
+          {
+            id: "core",
+            ownedGlobs: ["src/core/**"],
+            verifyCmd: "node -v",
+            ratchet: { metrics: [{ name: "s", baseline: 1, op: ">=" }], holdoutCmd: "node h_core.mjs" },
+          },
+          {
+            id: "ui",
+            ownedGlobs: ["src/ui/**"],
+            verifyCmd: "node -v",
+            ratchet: { metrics: [{ name: "u", baseline: 1, op: ">=" }], holdoutCmd: "node h_ui.mjs" },
+          },
+        ],
+        ownedRegions: [],
+        gates: [{ id: "g1", cmd: "node -v", ratchet: { holdoutCmd: "node h_gate.mjs" } }],
+        ratchet: { metrics: [{ name: "m", baseline: 1, op: ">=" }], holdoutCmd: "node h_mission.mjs" },
+      }),
+      { persistHoldouts: true, privateDir: privDir },
+    );
+    assert.equal(extracted.ok, true);
+    assert.match(extracted.privateHoldoutRef, PRIVATE_HOLDOUT_REF_RE);
+    assert.equal(makeExtractedHoldoutRef("custom_1"), "pod-extract-custom_1");
+
+    const planB1 = store.planMission(mB.id, { ...extracted.planPayload, privateDir: privDir });
+    assert.equal(planB1.ok, true, (planB1.errors || []).join("; "));
+    const afterB1 = loadPrivateHoldout(mB.id, null, privDir);
+    assert.deepEqual(Object.keys(afterB1).sort(), ["gate:g1", "lane:core", "lane:ui", "mission"]);
+
+    // Re-plan mB removing ui lane and gate holdout -> ONLY lane:core holdout remains (zero stale keys!)
+    const planB2 = store.planMission(mB.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          ownedGlobs: ["src/core/**"],
+          verifyCmd: "node -v",
+          ratchet: { holdoutCmd: "node h_core_v2.mjs" },
+        },
+      ],
+      privateDir: privDir,
+    });
+    assert.equal(planB2.ok, true);
+    const afterB2 = loadPrivateHoldout(mB.id, null, privDir);
+    assert.deepEqual(Object.keys(afterB2), ["lane:core"]);
+    assert.equal(afterB2["lane:core"].holdoutCmd, "node h_core_v2.mjs");
+
+    // Re-plan mB with NO holdouts -> <mB.id>.holdouts.json is unlinked cleanly!
+    const planB3 = store.planMission(mB.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      privateDir: privDir,
+    });
+    assert.equal(planB3.ok, true);
+    assert.equal(existsSync(privateHoldoutPath(mB.id, privDir)), false, "re-plan without holdouts must delete stale holdouts file");
+    assert.equal(clearPrivateHoldouts(mB.id, privDir), false);
   });
 });

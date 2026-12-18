@@ -1,9 +1,24 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defaultPrivateDir } from "./paths.mjs";
 import { toPublicRatchetSpec, validateRatchetResult, validateRatchetSpec } from "./ui-contracts.mjs";
 
 export { toPublicRatchetSpec };
+
+export const PRIVATE_HOLDOUT_REF_RE = /^pod-extract-[a-zA-Z0-9_-]+$/;
+
+export function makeExtractedHoldoutRef(rawId) {
+  const cleaned = String(rawId || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (!cleaned) {
+    throw new Error("makeExtractedHoldoutRef requires a non-empty identifier.");
+  }
+  if (PRIVATE_HOLDOUT_REF_RE.test(cleaned)) return cleaned;
+  return `pod-extract-${cleaned}`;
+}
 
 const METRIC_LINE_RE = /^OVERDRIVE_METRICS_JSON:(?:\[nonce=([a-zA-Z0-9_-]+)\]:)?\s*(\{.*\})\s*$/;
 const METRIC_PREFIX_RE = /^OVERDRIVE_METRICS_JSON:(?:\[nonce=([a-zA-Z0-9_-]+)\]:)?\s*(.*)$/;
@@ -364,6 +379,10 @@ function normalizeAndValidateHoldoutSpec(spec) {
   return { ok: errors.length === 0, errors, rules, hasExplicitRules };
 }
 
+export function validateHoldoutSpec(spec) {
+  return normalizeAndValidateHoldoutSpec(spec);
+}
+
 export function evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations = []) {
   let holdoutPassed = true;
   const specCheck = normalizeAndValidateHoldoutSpec(spec);
@@ -622,8 +641,58 @@ export function evaluateRatchet(
   return result;
 }
 
+function findEnclosingGitDir(dirPath) {
+  let cur = path.resolve(dirPath);
+  while (true) {
+    if (path.basename(cur).toLowerCase() === ".git" || existsSync(path.join(cur, ".git"))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function findNearestExistingAncestor(dirPath) {
+  let cur = path.resolve(dirPath);
+  while (true) {
+    if (existsSync(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
 function privateRootDir(baseDir = null) {
-  return path.resolve(baseDir || defaultPrivateDir());
+  const resolved = path.resolve(baseDir || defaultPrivateDir());
+  const directGitRoot = findEnclosingGitDir(resolved);
+  if (directGitRoot) {
+    const err = new Error(
+      `PRIVATE_DIR_IN_GIT_REPO: private holdout directory "${resolved}" is inside git repository/worktree "${directGitRoot}" and is forbidden.`,
+    );
+    err.code = "PRIVATE_DIR_IN_GIT_REPO";
+    throw err;
+  }
+  const existingAncestor = findNearestExistingAncestor(resolved);
+  if (existingAncestor) {
+    try {
+      const realAncestor = realpathSync(existingAncestor);
+      if (realAncestor !== existingAncestor) {
+        const realGitRoot = findEnclosingGitDir(realAncestor);
+        if (realGitRoot) {
+          const err = new Error(
+            `PRIVATE_DIR_IN_GIT_REPO: private holdout directory "${resolved}" resolves inside git repository/worktree "${realGitRoot}" and is forbidden.`,
+          );
+          err.code = "PRIVATE_DIR_IN_GIT_REPO";
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (err?.code === "PRIVATE_DIR_IN_GIT_REPO") throw err;
+    }
+  }
+  return resolved;
 }
 
 function safeMissionFilename(missionId) {
@@ -639,14 +708,54 @@ export function privateHoldoutPath(missionId, baseDir = null) {
   return path.join(privateRootDir(baseDir), safeMissionFilename(missionId)).replaceAll("\\", "/");
 }
 
+function writePrivateHoldoutMapAtomic(filePath, holdoutMap) {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(holdoutMap, null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+  return filePath;
+}
+
+/** Remove coordinator-private holdouts file for a mission (no-op if absent). */
+export function clearPrivateHoldouts(missionId, baseDir = null) {
+  const filePath = privateHoldoutPath(missionId, baseDir);
+  if (existsSync(filePath)) {
+    unlinkSync(filePath);
+    return true;
+  }
+  return false;
+}
+
+/** Atomically replace (or clear when empty) the full private holdout map for a mission. */
+export function replacePrivateHoldouts(missionId, holdoutMap, baseDir = null) {
+  if (holdoutMap !== null && holdoutMap !== undefined && !isPlainObject(holdoutMap)) {
+    throw new Error("replacePrivateHoldouts requires a plain object holdoutMap (or null/empty to clear).");
+  }
+  const entries = isPlainObject(holdoutMap)
+    ? Object.entries(holdoutMap).filter(([k, v]) => typeof k === "string" && k.trim() && isPlainObject(v))
+    : [];
+  if (entries.length === 0) {
+    clearPrivateHoldouts(missionId, baseDir);
+    return null;
+  }
+  const filePath = privateHoldoutPath(missionId, baseDir);
+  return writePrivateHoldoutMapAtomic(filePath, Object.fromEntries(entries));
+}
+
 /** Persist a coordinator-private holdout spec under OVERDRIVE_PRIVATE_DIR (never in repo/worktree). */
 export function savePrivateHoldout(missionId, key, holdoutSpec, baseDir = null) {
   if (!key || typeof key !== "string") {
     throw new Error("savePrivateHoldout requires a non-empty string key.");
   }
   const filePath = privateHoldoutPath(missionId, baseDir);
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
 
   let storeMap = {};
   if (existsSync(filePath)) {
@@ -658,10 +767,7 @@ export function savePrivateHoldout(missionId, key, holdoutSpec, baseDir = null) 
     }
   }
   storeMap[key] = holdoutSpec;
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmpPath, JSON.stringify(storeMap, null, 2), { encoding: "utf8", mode: 0o600 });
-  renameSync(tmpPath, filePath);
-  return filePath;
+  return writePrivateHoldoutMapAtomic(filePath, storeMap);
 }
 
 /** Load a coordinator-private holdout spec (or full map when key is null/undefined). */

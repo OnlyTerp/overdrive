@@ -312,7 +312,7 @@ export function claimSingleAttemptKey(
   laneId,
   provider,
   ledgerDir = defaultCloudLedgerDir(),
-  { forceRetry = false, metadata = {} } = {},
+  { forceRetry = false, holdLock = false, metadata = {} } = {},
 ) {
   if (!missionSlug || !laneId || !provider) {
     throw new Error("claimSingleAttemptKey requires missionSlug, laneId, and provider.");
@@ -324,6 +324,7 @@ export function claimSingleAttemptKey(
   const now = new Date().toISOString();
 
   let record;
+  let release = () => {};
   if (!forceRetry) {
     record = {
       key,
@@ -361,6 +362,14 @@ export function claimSingleAttemptKey(
       }
       throw err;
     }
+    let lockHeld = true;
+    release = () => {
+      if (!lockHeld) return;
+      lockHeld = false;
+      try {
+        unlinkSync(lockPath);
+      } catch {}
+    };
     try {
       let previous = null;
       if (existsSync(recordPath)) {
@@ -383,10 +392,12 @@ export function claimSingleAttemptKey(
         ...metadata,
       };
       writeJsonAtomic(recordPath, record);
-    } finally {
-      try {
-        unlinkSync(lockPath);
-      } catch {}
+    } catch (err) {
+      release();
+      throw err;
+    }
+    if (!holdLock) {
+      release();
     }
   }
 
@@ -411,7 +422,20 @@ export function claimSingleAttemptKey(
     recordPath,
     record,
     update,
+    release,
   };
+}
+
+function buildDevinVmSpawnPayload({ platform = "linux", mode = undefined, repo = "" } = {}) {
+  const payload = { platform };
+  const cleanRepo = String(repo || "").trim();
+  if (/^https?:|^git@/.test(cleanRepo)) {
+    payload.repo = cleanRepo;
+  }
+  if (mode) {
+    payload.mode = mode;
+  }
+  return payload;
 }
 
 /**
@@ -525,9 +549,10 @@ export function dispatchCloudWorker(
 
   let cmd;
   let args;
+  const vmSpawnPayload = provider === "devin-vm" ? buildDevinVmSpawnPayload({ platform, mode, repo: repoTarget }) : null;
   if (provider === "devin-vm") {
     cmd = process.execPath;
-    args = [bridgePath || "devin-vm", "call", "vm_spawn", "--json", JSON.stringify({ platform, mode })];
+    args = [bridgePath || "devin-vm", "call", "vm_spawn", "--json", JSON.stringify(vmSpawnPayload)];
   } else if (useClaudeScript) {
     const psExe = process.platform === "win32" ? "powershell.exe" : "pwsh";
     args = [
@@ -559,7 +584,7 @@ export function dispatchCloudWorker(
     if (baseBranch) args.push("--branch", baseBranch);
     if (resolvedModel) args.push("--model", String(resolvedModel));
     if (account) args.push("--account", String(account));
-    args.push("--wait", "0", boundPrompt);
+    args.push("--wait", "0", "--", boundPrompt);
   }
 
   if (dryRun) {
@@ -585,9 +610,25 @@ export function dispatchCloudWorker(
       baseBranch,
       repo: repoTarget,
       secretHits,
-      commandPreview: { cmd, argsCount: args.length, runnerKind: provider === "devin-vm" ? "devin-vm" : useClaudeScript ? "claude-cloud.ps1" : "connect-anything" },
+      commandPreview: {
+        cmd,
+        args,
+        argsCount: args.length,
+        ...(vmSpawnPayload ? { payload: vmSpawnPayload } : {}),
+        runnerKind: provider === "devin-vm" ? "devin-vm" : useClaudeScript ? "claude-cloud.ps1" : "connect-anything",
+      },
       boundPrompt,
     };
+  }
+
+  // Fail closed on empty devin-vm commands when keepAlive is false BEFORE runner checks or ledger writes
+  // so no billed idle VM is ever spawned and no ledger entry blocks a follow-up call.
+  if (provider === "devin-vm" && !keepAlive && (!safeCommand || !safeCommand.trim())) {
+    const err = new Error(
+      `DEVIN_VM_COMMAND_REQUIRED: devin-vm dispatch for lane "${laneId}" requires a non-empty command when keepAlive is false.`,
+    );
+    err.code = "DEVIN_VM_COMMAND_REQUIRED";
+    throw err;
   }
 
   // Validate required local runner binaries BEFORE claiming any single-attempt ledger key.
@@ -618,11 +659,20 @@ export function dispatchCloudWorker(
   }
 
   // Atomically lock both missionKey and distinct mission.slug in canonical sorted order.
+  // When forceRetry is true, hold ${recordPath}.lock across provider spawn to block concurrent double-spawns.
   const acquiredClaims = [];
+  const releaseAllClaimLocks = () => {
+    for (const ac of acquiredClaims) {
+      try {
+        ac.claim.release?.();
+      } catch {}
+    }
+  };
   try {
     for (const entry of canonicalKeys) {
       const c = claimSingleAttemptKey(entry.missionKeyPart, laneId, provider, resolvedLedgerDir, {
         forceRetry,
+        holdLock: forceRetry,
         metadata: {
           missionSlug: slug,
           canonicalMissionKey: String(missionKey),
@@ -637,6 +687,7 @@ export function dispatchCloudWorker(
       acquiredClaims.push({ ...entry, claim: c });
     }
   } catch (err) {
+    releaseAllClaimLocks();
     if (!forceRetry) {
       for (const ac of acquiredClaims) {
         try {
@@ -660,197 +711,200 @@ export function dispatchCloudWorker(
     },
   };
 
-  if (provider === "devin-vm") {
-    let vmSession = null;
-    let execOut = null;
-    let vmArchived = false;
-    try {
-      const vmRepo = /^https?:|^git@/.test(String(repoTarget || "")) ? String(repoTarget) : "";
-      vmSession = spawnDevinSandbox({
-        platform,
-        mode,
-        repo: vmRepo,
-        bridgePath,
-        runner,
-        timeoutMs,
-      });
-      const sessionId = vmSession?.session_id || vmSession?.id;
-      if (!sessionId) {
-        throw new Error(`devin-vm vm_spawn did not return session_id: ${JSON.stringify(vmSession)}`);
-      }
-      if (safeCommand) {
-        execOut = execInDevinSandbox(sessionId, safeCommand, {
-          cwd,
+  try {
+    if (provider === "devin-vm") {
+      let vmSession = null;
+      let execOut = null;
+      let vmArchived = false;
+      try {
+        vmSession = spawnDevinSandbox({
+          platform,
+          mode,
+          repo: vmSpawnPayload?.repo || "",
           bridgePath,
           runner,
           timeoutMs,
         });
-      }
-      const execExit = execOut?.exit_code ?? execOut?.exitCode;
-      if (execOut && Number.isInteger(execExit) && execExit !== 0) {
-        throw new Error(`devin-vm command exited with ${execExit}: ${(execOut.stderr || execOut.stdout || "").slice(-500)}`);
-      }
-      if (!keepAlive) {
-        archiveDevinSandbox(sessionId, { bridgePath, runner, timeoutMs: 60_000 });
-        vmArchived = true;
-      }
-      const jobRef = {
-        provider: "devin-vm",
-        sessionId,
-        mode,
-        platform,
-        vmArchived,
-        outputBranch: targetOutputBranch,
-        scriptPath: bridgePath,
-      };
-      const finalRecord = claim.update({
-        status: "dispatched",
-        dispatchedAt: new Date().toISOString(),
-        jobRef,
-      });
-      if (store?.recordEvent && mission) {
-        store.recordEvent(
-          mission.id,
-          "coordinator",
-          "cloud_dispatched",
-          {
-            laneId,
-            provider: "devin-vm",
-            model: resolvedModel || "devin-vm",
-            branchName: targetOutputBranch,
-            attemptKey: claim.attemptKey,
-            jobRef,
-            status: lane?.status || "active",
-          },
-          {
-            laneId,
-            actor: `devin-vm/${mode}`,
-            summary: `Executed devin-vm sandbox ${sessionId} for lane ${laneId}`,
-          },
-        );
-      }
-      return {
-        ok: true,
-        attemptKey: claim.attemptKey,
-        ledgerPath: claim.recordPath,
-        status: finalRecord.status,
-        provider: "devin-vm",
-        model: resolvedModel || "devin-vm",
-        cap: null,
-        outputBranch: targetOutputBranch,
-        boundPrompt,
-        jobRef,
-        vmSession,
-        vmExec: execOut,
-        vmArchived,
-        stdout: execOut?.stdout || "",
-        raw: execOut || vmSession,
-      };
-    } catch (err) {
-      const sid = vmSession?.session_id || vmSession?.id;
-      if (sid && !vmArchived && !keepAlive) {
-        try {
-          archiveDevinSandbox(sid, { bridgePath, runner, timeoutMs: 60_000 });
+        const sessionId = vmSession?.session_id || vmSession?.id;
+        if (!sessionId) {
+          throw new Error(`devin-vm vm_spawn did not return session_id: ${JSON.stringify(vmSession)}`);
+        }
+        if (safeCommand && safeCommand.trim()) {
+          execOut = execInDevinSandbox(sessionId, safeCommand, {
+            cwd,
+            bridgePath,
+            runner,
+            timeoutMs,
+          });
+        }
+        const execExit = execOut?.exit_code ?? execOut?.exitCode;
+        if (execOut && Number.isInteger(execExit) && execExit !== 0) {
+          throw new Error(`devin-vm command exited with ${execExit}: ${(execOut.stderr || execOut.stdout || "").slice(-500)}`);
+        }
+        if (!keepAlive) {
+          archiveDevinSandbox(sessionId, { bridgePath, runner, timeoutMs: 60_000 });
           vmArchived = true;
-        } catch {}
+        }
+        const jobRef = {
+          provider: "devin-vm",
+          sessionId,
+          mode,
+          platform,
+          vmArchived,
+          outputBranch: targetOutputBranch,
+          scriptPath: bridgePath,
+        };
+        const finalRecord = claim.update({
+          status: "dispatched",
+          dispatchedAt: new Date().toISOString(),
+          jobRef,
+        });
+        if (store?.recordEvent && mission) {
+          store.recordEvent(
+            mission.id,
+            "coordinator",
+            "cloud_dispatched",
+            {
+              laneId,
+              provider: "devin-vm",
+              model: resolvedModel || "devin-vm",
+              branchName: targetOutputBranch,
+              attemptKey: claim.attemptKey,
+              jobRef,
+              status: lane?.status || "active",
+            },
+            {
+              laneId,
+              actor: `devin-vm/${mode}`,
+              summary: `Executed devin-vm sandbox ${sessionId} for lane ${laneId}`,
+            },
+          );
+        }
+        return {
+          ok: true,
+          attemptKey: claim.attemptKey,
+          ledgerPath: claim.recordPath,
+          status: finalRecord.status,
+          provider: "devin-vm",
+          model: resolvedModel || "devin-vm",
+          cap: null,
+          outputBranch: targetOutputBranch,
+          boundPrompt,
+          jobRef,
+          vmSession,
+          vmExec: execOut,
+          vmArchived,
+          stdout: execOut?.stdout || "",
+          raw: execOut || vmSession,
+        };
+      } catch (err) {
+        const sid = vmSession?.session_id || vmSession?.id;
+        if (sid && !vmArchived && !keepAlive) {
+          try {
+            archiveDevinSandbox(sid, { bridgePath, runner, timeoutMs: 60_000 });
+            vmArchived = true;
+          } catch {}
+        }
+        claim.update({ status: "failed_no_retry", error: String(err?.message || err).slice(0, 1500), vmArchived });
+        const wrapped = new Error(`Cloud spawn failed for devin-vm (${laneId}) [no auto-retry]: ${err?.message || err}`);
+        wrapped.code = "CLOUD_SPAWN_FAILED_NO_RETRY";
+        wrapped.ledgerPath = claim.recordPath;
+        wrapped.vmArchived = vmArchived;
+        throw wrapped;
       }
-      claim.update({ status: "failed_no_retry", error: String(err?.message || err).slice(0, 1500), vmArchived });
-      const wrapped = new Error(`Cloud spawn failed for devin-vm (${laneId}) [no auto-retry]: ${err?.message || err}`);
-      wrapped.code = "CLOUD_SPAWN_FAILED_NO_RETRY";
-      wrapped.ledgerPath = claim.recordPath;
-      wrapped.vmArchived = vmArchived;
-      throw wrapped;
     }
-  }
 
-  const exec = typeof runner === "function" ? runner : defaultRunner;
+    const exec = typeof runner === "function" ? runner : defaultRunner;
 
-  let res;
-  try {
-    res = exec(cmd, args, {
-      cwd: lane?.worktreePath && existsSync(lane.worktreePath) ? lane.worktreePath : mission?.repoRoot || process.cwd(),
-      shell: false,
-      windowsHide: true,
-      encoding: "utf8",
-      timeout: timeoutMs,
+    let res;
+    try {
+      res = exec(cmd, args, {
+        cwd: lane?.worktreePath && existsSync(lane.worktreePath) ? lane.worktreePath : mission?.repoRoot || process.cwd(),
+        shell: false,
+        windowsHide: true,
+        encoding: "utf8",
+        timeout: timeoutMs,
+      });
+    } catch (err) {
+      claim.update({ status: "failed_no_retry", error: String(err?.message || err) });
+      throw err;
+    }
+
+    const exitCode = res?.status ?? res?.exitCode ?? (res?.error ? 1 : 0);
+    const stdout = String(res?.stdout || "");
+    const stderr = String(res?.stderr || "");
+    const parsed = parseJsonSafe(stdout);
+
+    if (res?.error || exitCode !== 0 || (parsed && ["error", "no_route", "run_failed"].includes(parsed.status))) {
+      const reason = parsed?.error || parsed?.status || res?.error?.message || stderr.trim() || stdout.trim() || `exit ${exitCode}`;
+      claim.update({ status: "failed_no_retry", exitCode, error: String(reason).slice(0, 1500), rawResponse: parsed || null });
+      const err = new Error(`Cloud spawn failed for ${provider} (${laneId}) [no auto-retry]: ${reason}`);
+      err.code = "CLOUD_SPAWN_FAILED_NO_RETRY";
+      err.ledgerPath = claim.recordPath;
+      throw err;
+    }
+
+    const groupIdMatch = stdout.match(/\b(g-[A-Za-z0-9-]+)\b/);
+    const urlMatch = stdout.match(/https:\/\/\S+/);
+    const jobRef = {
+      provider,
+      jobId: parsed?.jobId || parsed?.id || groupIdMatch?.[1] || null,
+      triggerId: parsed?.trigger_id || parsed?.triggerId || null,
+      sessionId: parsed?.session_id || parsed?.sessionId || null,
+      route: parsed?.route || account || null,
+      account: parsed?.account || account || null,
+      url: parsed?.link || parsed?.url || urlMatch?.[0] || null,
+      model: parsed?.model || resolvedModel || null,
+      cap: resolvedCap,
+      outputBranch: targetOutputBranch,
+      scriptPath: useClaudeScript ? claudeScript : connectAnythingPath,
+    };
+
+    const finalRecord = claim.update({
+      status: "dispatched",
+      dispatchedAt: new Date().toISOString(),
+      jobRef,
     });
-  } catch (err) {
-    claim.update({ status: "failed_no_retry", error: String(err?.message || err) });
-    throw err;
+
+    if (store?.recordEvent && mission) {
+      store.recordEvent(
+        mission.id,
+        "coordinator",
+        "cloud_dispatched",
+        {
+          laneId,
+          provider,
+          model: jobRef.model,
+          cap: jobRef.cap,
+          branchName: targetOutputBranch,
+          attemptKey: claim.attemptKey,
+          jobRef,
+          status: lane?.status || "active",
+        },
+        {
+          laneId,
+          actor: `${provider}/${jobRef.model || "default"}`,
+          summary: `Dispatched cloud lane ${laneId} via ${provider} -> ${targetOutputBranch}`,
+        },
+      );
+    }
+
+    return {
+      ok: true,
+      attemptKey: claim.attemptKey,
+      ledgerPath: claim.recordPath,
+      status: finalRecord.status,
+      provider,
+      model: jobRef.model,
+      cap: resolvedCap,
+      outputBranch: targetOutputBranch,
+      boundPrompt,
+      jobRef,
+      raw: parsed || stdout.trim(),
+    };
+  } finally {
+    releaseAllClaimLocks();
   }
-
-  const exitCode = res?.status ?? res?.exitCode ?? (res?.error ? 1 : 0);
-  const stdout = String(res?.stdout || "");
-  const stderr = String(res?.stderr || "");
-  const parsed = parseJsonSafe(stdout);
-
-  if (res?.error || exitCode !== 0 || (parsed && ["error", "no_route", "run_failed"].includes(parsed.status))) {
-    const reason = parsed?.error || parsed?.status || res?.error?.message || stderr.trim() || stdout.trim() || `exit ${exitCode}`;
-    claim.update({ status: "failed_no_retry", exitCode, error: String(reason).slice(0, 1500), rawResponse: parsed || null });
-    const err = new Error(`Cloud spawn failed for ${provider} (${laneId}) [no auto-retry]: ${reason}`);
-    err.code = "CLOUD_SPAWN_FAILED_NO_RETRY";
-    err.ledgerPath = claim.recordPath;
-    throw err;
-  }
-
-  const groupIdMatch = stdout.match(/\b(g-[A-Za-z0-9-]+)\b/);
-  const urlMatch = stdout.match(/https:\/\/\S+/);
-  const jobRef = {
-    provider,
-    jobId: parsed?.jobId || parsed?.id || groupIdMatch?.[1] || null,
-    triggerId: parsed?.trigger_id || parsed?.triggerId || null,
-    sessionId: parsed?.session_id || parsed?.sessionId || null,
-    route: parsed?.route || account || null,
-    account: parsed?.account || account || null,
-    url: parsed?.link || parsed?.url || urlMatch?.[0] || null,
-    model: parsed?.model || resolvedModel || null,
-    cap: resolvedCap,
-    outputBranch: targetOutputBranch,
-    scriptPath: useClaudeScript ? claudeScript : connectAnythingPath,
-  };
-
-  const finalRecord = claim.update({
-    status: "dispatched",
-    dispatchedAt: new Date().toISOString(),
-    jobRef,
-  });
-
-  if (store?.recordEvent && mission) {
-    store.recordEvent(
-      mission.id,
-      "coordinator",
-      "cloud_dispatched",
-      {
-        laneId,
-        provider,
-        model: jobRef.model,
-        cap: jobRef.cap,
-        branchName: targetOutputBranch,
-        attemptKey: claim.attemptKey,
-        jobRef,
-        status: lane?.status || "active",
-      },
-      {
-        laneId,
-        actor: `${provider}/${jobRef.model || "default"}`,
-        summary: `Dispatched cloud lane ${laneId} via ${provider} -> ${targetOutputBranch}`,
-      },
-    );
-  }
-
-  return {
-    ok: true,
-    attemptKey: claim.attemptKey,
-    ledgerPath: claim.recordPath,
-    status: finalRecord.status,
-    provider,
-    model: jobRef.model,
-    cap: resolvedCap,
-    outputBranch: targetOutputBranch,
-    boundPrompt,
-    jobRef,
-    raw: parsed || stdout.trim(),
-  };
 }
 
 /**
@@ -980,7 +1034,8 @@ export function pollCloudJob(
   if (!targetId) {
     throw new Error("pollCloudJob requires a jobId, triggerId, or sessionId.");
   }
-  const resolvedConnectAnything = connectAnythingPath || defaultConnectAnythingBin() || "connect-anything";
+  const resolvedConnectAnything =
+    connectAnythingPath || scriptPath || ref.scriptPath || defaultConnectAnythingBin() || "connect-anything";
   const res = exec(process.execPath, [resolvedConnectAnything, "job", targetId, "--json"], {
     shell: false,
     windowsHide: true,
@@ -1122,8 +1177,34 @@ function auditStagedIngestTree({
     if ((rawBranch?.status ?? 0) !== 0) {
       throw new Error(`git diff --raw failed in staging: ${rawBranch?.stderr || rawBranch?.stdout}`);
     }
-    nameStatusEntries.push(...parseNameStatusZ(nsBranch?.stdout));
-    rawEntries.push(...parseRawDiffZ(rawBranch?.stdout));
+    // Also inspect index + working-tree diffs against auditBase so mirrored dirty tracked edits from targetDir
+    // (tampered contracts, out-of-scope edits, mode 120000 symlinks) are always audited before promoting.
+    const nsCached = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--cached", "--name-status", "-z", "-M", auditBase], gitOpts);
+    if ((nsCached?.status ?? 0) !== 0) {
+      throw new Error(`git diff --cached --name-status failed in staging: ${nsCached?.stderr || nsCached?.stdout}`);
+    }
+    const nsWork = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--name-status", "-z", "-M", auditBase], gitOpts);
+    if ((nsWork?.status ?? 0) !== 0) {
+      throw new Error(`git diff --name-status (worktree) failed in staging: ${nsWork?.stderr || nsWork?.stdout}`);
+    }
+    const rawCached = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--cached", "--raw", "-z", auditBase], gitOpts);
+    if ((rawCached?.status ?? 0) !== 0) {
+      throw new Error(`git diff --cached --raw failed in staging: ${rawCached?.stderr || rawCached?.stdout}`);
+    }
+    const rawWork = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--raw", "-z", auditBase], gitOpts);
+    if ((rawWork?.status ?? 0) !== 0) {
+      throw new Error(`git diff --raw (worktree) failed in staging: ${rawWork?.stderr || rawWork?.stdout}`);
+    }
+    nameStatusEntries.push(
+      ...parseNameStatusZ(nsBranch?.stdout),
+      ...parseNameStatusZ(nsCached?.stdout),
+      ...parseNameStatusZ(nsWork?.stdout),
+    );
+    rawEntries.push(
+      ...parseRawDiffZ(rawBranch?.stdout),
+      ...parseRawDiffZ(rawCached?.stdout),
+      ...parseRawDiffZ(rawWork?.stdout),
+    );
   }
 
   const untrackedRes = exec("git", ["-C", stagingDir, "ls-files", "--others", "--exclude-standard", "-z"], gitOpts);
@@ -1218,7 +1299,11 @@ function auditStagedIngestTree({
   // 3. Enforce lane ownedGlobs + ownedRegions containment.
   const ownedGlobs = Array.isArray(lane?.ownedGlobs) ? lane.ownedGlobs : [];
   const ownedRegions = Array.isArray(lane?.ownedRegions) ? lane.ownedRegions : [];
-  const trackedByPath = new Map(nameStatusEntries.map((e) => [e.path, e]));
+  const trackedEntriesByPath = new Map();
+  for (const e of nameStatusEntries) {
+    if (!trackedEntriesByPath.has(e.path)) trackedEntriesByPath.set(e.path, []);
+    trackedEntriesByPath.get(e.path).push(e);
+  }
   const outOfScopeFiles = [];
   const regionViolations = [];
 
@@ -1230,8 +1315,8 @@ function auditStagedIngestTree({
       continue;
     }
 
-    const trackedEntry = trackedByPath.get(touched);
-    if (trackedEntry && (trackedEntry.status === "deleted" || trackedEntry.status === "renamed" || trackedEntry.oldPath)) {
+    const trackedEntries = trackedEntriesByPath.get(touched) || [];
+    if (trackedEntries.some((te) => te.status === "deleted" || te.status === "renamed" || te.oldPath)) {
       outOfScopeFiles.push(touched);
       regionViolations.push({
         path: touched,
@@ -1285,6 +1370,136 @@ function auditStagedIngestTree({
   }
 
   return { touchedFiles, allTouchedPaths };
+}
+
+function mirrorTargetWorktreeIntoStaging({
+  targetDir,
+  stagingDir,
+  lane,
+  contracts = [],
+  sourceDesc = "target worktree",
+  mode = "patch",
+  exec,
+  gitOpts,
+}) {
+  // Inspect staged index diffs first so staged-only mode 120000 symlinks or frozen contract mutations
+  // in targetDir can never evade diff-against-worktree checks (even when core.symlinks=false).
+  const cachedRawRes = exec(
+    "git",
+    ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--cached", "--raw", "-z", "HEAD"],
+    gitOpts,
+  );
+  const cachedRawEntries = (cachedRawRes?.status ?? 1) === 0 ? parseRawDiffZ(cachedRawRes?.stdout) : [];
+  const stagedSymlinks = cachedRawEntries.filter((e) => e.newMode === "120000").map((e) => e.path);
+  if (stagedSymlinks.length > 0) {
+    const err = new Error(
+      `SYMLINK_FORBIDDEN: lane worktree stages mode 120000 symlink(s): ${stagedSymlinks.join(", ")}`,
+    );
+    err.code = "SYMLINK_FORBIDDEN";
+    err.paths = stagedSymlinks;
+    throw err;
+  }
+  if (cachedRawEntries.length > 0) {
+    const stagedPaths = cachedRawEntries.flatMap((e) => (e.oldPath ? [e.path, e.oldPath] : [e.path]));
+    assertNoSharedContractMutation(stagedPaths, contracts, sourceDesc);
+  }
+
+  // Mirror any existing dirty tracked diffs from targetDir into stagingDir so
+  // both patch-mode and branch-mode ingests audit the real post-ingest working tree.
+  const cachedDiffRes =
+    cachedRawEntries.length > 0
+      ? exec("git", ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--cached", "--binary", "HEAD"], gitOpts)
+      : null;
+  const cachedDiffText = cachedDiffRes && (cachedDiffRes?.status ?? 1) === 0 ? String(cachedDiffRes.stdout || "") : "";
+
+  if (cachedDiffText.length > 0) {
+    const replayCachedRes = exec(
+      "git",
+      ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--cached", "--whitespace=nowarn", "-"],
+      { ...gitOpts, input: cachedDiffText },
+    );
+    if ((replayCachedRes?.status ?? 0) !== 0) {
+      throw new Error(
+        `Failed to mirror staged target worktree diff into staging: ${replayCachedRes?.stderr || replayCachedRes?.stdout}`,
+      );
+    }
+  }
+
+  const priorDiffRes = exec(
+    "git",
+    ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--binary", "HEAD"],
+    gitOpts,
+  );
+  if ((priorDiffRes?.status ?? 0) === 0 && String(priorDiffRes?.stdout || "").length > 0) {
+    const applyArgs =
+      cachedDiffText.length > 0
+        ? ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"]
+        : ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--index", "--whitespace=nowarn", "-"];
+    const replayPriorRes = exec("git", applyArgs, { ...gitOpts, input: String(priorDiffRes.stdout) });
+    if ((replayPriorRes?.status ?? 0) !== 0) {
+      // Check if dirty tracked edits in targetDir touched frozen sharedContracts before reporting generic apply conflict.
+      const dirtyNamesRes = exec(
+        "git",
+        ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--name-only", "-z", "HEAD"],
+        gitOpts,
+      );
+      if ((dirtyNamesRes?.status ?? 1) === 0) {
+        const dirtyNames = String(dirtyNamesRes.stdout || "")
+          .split("\0")
+          .map((s) => normalizeRelSafe(s))
+          .filter(Boolean);
+        assertNoSharedContractMutation(dirtyNames, contracts, sourceDesc);
+      }
+      throw new Error(
+        `Failed to mirror dirty target worktree diff into staging: ${replayPriorRes?.stderr || replayPriorRes?.stdout}`,
+      );
+    }
+  }
+
+  const targetUntrackedRes = exec("git", ["-C", targetDir, "ls-files", "--others", "--exclude-standard", "-z"], gitOpts);
+  if ((targetUntrackedRes?.status ?? 0) === 0) {
+    const rawTargetUntracked = String(targetUntrackedRes?.stdout || "")
+      .split("\0")
+      .map((s) => normalizeRelSafe(s))
+      .filter(Boolean);
+    const ignoreGlobs = [
+      ...DEFAULT_IGNORE_UNTRACKED_GLOBS,
+      ...(Array.isArray(lane?.ignoreUntrackedGlobs) ? lane.ignoreUntrackedGlobs : []),
+    ];
+    const { activeUntrackedPaths } = classifyUntrackedPaths(
+      targetDir,
+      rawTargetUntracked,
+      Array.isArray(lane?.readOnlyMounts) ? lane.readOnlyMounts : [],
+      ignoreGlobs,
+    );
+    for (const rel of activeUntrackedPaths) {
+      const srcAbs = path.join(targetDir, rel);
+      let lst = null;
+      try {
+        lst = lstatSync(srcAbs);
+      } catch {}
+      if (!lst) continue;
+      if (lst.isSymbolicLink()) {
+        const err = new Error(`SYMLINK_FORBIDDEN: lane worktree contains untracked symlink "${rel}"`);
+        err.code = "SYMLINK_FORBIDDEN";
+        err.paths = [rel];
+        throw err;
+      }
+      if (lst.isFile()) {
+        const dstAbs = path.join(stagingDir, rel);
+        if (mode === "branch" && existsSync(dstAbs)) {
+          assertNoSharedContractMutation([rel], contracts, sourceDesc);
+          const err = new Error(
+            `MERGE_CONFLICT: untracked file "${rel}" in target worktree conflicts with incoming ${sourceDesc}.`,
+          );
+          err.code = "MERGE_CONFLICT";
+          throw err;
+        }
+        mkdirSync(path.dirname(dstAbs), { recursive: true });
+        writeFileSync(dstAbs, readFileSync(srcAbs));
+      }
+    }
+  }
 }
 
 /**
@@ -1401,61 +1616,16 @@ export function ingestCloudArtifact(
     stagingCreated = true;
 
     if (isPatchMode) {
-      // Mirror any existing dirty tracked/untracked state from targetDir into stagingDir so
-      // cumulative multi-patch ingests are audited against the real post-ingest working tree.
-      const priorDiffRes = exec(
-        "git",
-        ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--binary", "HEAD"],
+      mirrorTargetWorktreeIntoStaging({
+        targetDir,
+        stagingDir,
+        lane,
+        contracts: mission?.contracts || [],
+        sourceDesc: `patch "${patchPath || "inline"}"`,
+        mode: "patch",
+        exec,
         gitOpts,
-      );
-      if ((priorDiffRes?.status ?? 0) === 0 && String(priorDiffRes?.stdout || "").length > 0) {
-        const replayPriorRes = exec(
-          "git",
-          ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--index", "--whitespace=nowarn", "-"],
-          { ...gitOpts, input: String(priorDiffRes.stdout) },
-        );
-        if ((replayPriorRes?.status ?? 0) !== 0) {
-          throw new Error(
-            `Failed to mirror dirty target worktree diff into staging: ${replayPriorRes?.stderr || replayPriorRes?.stdout}`,
-          );
-        }
-      }
-      const targetUntrackedRes = exec("git", ["-C", targetDir, "ls-files", "--others", "--exclude-standard", "-z"], gitOpts);
-      if ((targetUntrackedRes?.status ?? 0) === 0) {
-        const rawTargetUntracked = String(targetUntrackedRes?.stdout || "")
-          .split("\0")
-          .map((s) => normalizeRelSafe(s))
-          .filter(Boolean);
-        const ignoreGlobs = [
-          ...DEFAULT_IGNORE_UNTRACKED_GLOBS,
-          ...(Array.isArray(lane?.ignoreUntrackedGlobs) ? lane.ignoreUntrackedGlobs : []),
-        ];
-        const { activeUntrackedPaths } = classifyUntrackedPaths(
-          targetDir,
-          rawTargetUntracked,
-          Array.isArray(lane?.readOnlyMounts) ? lane.readOnlyMounts : [],
-          ignoreGlobs,
-        );
-        for (const rel of activeUntrackedPaths) {
-          const srcAbs = path.join(targetDir, rel);
-          let lst = null;
-          try {
-            lst = lstatSync(srcAbs);
-          } catch {}
-          if (!lst) continue;
-          if (lst.isSymbolicLink()) {
-            const err = new Error(`SYMLINK_FORBIDDEN: lane worktree contains untracked symlink "${rel}"`);
-            err.code = "SYMLINK_FORBIDDEN";
-            err.paths = [rel];
-            throw err;
-          }
-          if (lst.isFile()) {
-            const dstAbs = path.join(stagingDir, rel);
-            mkdirSync(path.dirname(dstAbs), { recursive: true });
-            writeFileSync(dstAbs, readFileSync(srcAbs));
-          }
-        }
-      }
+      });
 
       const applyStageRes = exec(
         "git",
@@ -1578,6 +1748,19 @@ export function ingestCloudArtifact(
       throw err;
     }
 
+    // Mirror dirty tracked diffs & active untracked files from targetDir into post-merge stagingDir
+    // so pre-existing tampered contracts, out-of-scope edits, or untracked symlinks cannot bypass branch-mode audit.
+    mirrorTargetWorktreeIntoStaging({
+      targetDir,
+      stagingDir,
+      lane,
+      contracts: mission?.contracts || [],
+      sourceDesc: `cloud branch "${cleanRef}"`,
+      mode: "branch",
+      exec,
+      gitOpts,
+    });
+
     const { touchedFiles } = auditStagedIngestTree({
       stagingDir,
       mode: "branch",
@@ -1687,9 +1870,7 @@ export function spawnDevinSandbox({
   runner,
   timeoutMs = 120_000,
 } = {}) {
-  const payload = { platform };
-  if (repo) payload.repo = repo;
-  if (mode) payload.mode = mode;
+  const payload = buildDevinVmSpawnPayload({ platform, mode, repo });
   return invokeDevinBridge("vm_spawn", payload, { bridgePath, nodeExe, runner, timeoutMs });
 }
 

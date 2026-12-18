@@ -1005,6 +1005,7 @@ export function runMissionGate(
   }
 
   const status = ok ? "passed" : "failed";
+  const cleanupSkippedReason = cleanupAfterPass ? "unintegrated_gate_only" : undefined;
   const result = {
     exitCode: execRes.exitCode,
     durationMs: execRes.durationMs,
@@ -1012,24 +1013,25 @@ export function runMissionGate(
     stdoutTail: execRes.stdoutTail,
     stderrTail: execRes.stderrTail,
     ok,
+    unintegrated: true,
     cmd: gate.cmd,
     ...(violation ? { violation } : {}),
     ...(ratchetResult ? { ratchet: ratchetResult } : {}),
+    ...(cleanupSkippedReason ? { cleanupSkippedReason } : {}),
   };
   let mission = store.recordGateResult(m.id, gateId, { status, result });
 
-  const allReqPassed = mission.gates.every((g) => !g.required || g.status === "passed");
-  const allLanesVerified = mission.lanes.length > 0 && mission.lanes.every((l) => l.status === "verified");
-  if (allReqPassed && allLanesVerified && mission.gates.length > 0) {
-    mission = store.setMissionState(m.id, "completed", { reason: "All lanes verified and required gates passed." });
-    if (cleanupAfterPass) {
-      cleanupWorktrees(store, m.id);
-      mission = store.getMission(m.id);
-    }
-  } else if (!ok) {
+  // Unintegrated gate execution is diagnostic only: never mark the mission completed
+  // and never delete lane worktrees here. Stage 6 integrateMission is the sole completion
+  // and promotion authority after merging lanes, auditing contracts, and running private holdouts.
+  if (!ok) {
     mission = store.setMissionState(m.id, "verifying", { failedGate: gateId });
   }
-  return { result, mission };
+  return {
+    result,
+    mission,
+    ...(cleanupSkippedReason ? { cleanupSkippedReason } : {}),
+  };
 }
 
 export function cleanupWorktrees(store, missionId) {

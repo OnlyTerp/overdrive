@@ -534,8 +534,18 @@ export function createToolHandler(store, { fleetOverride } = {}) {
       case "overdrive_create":
         return { mission: store.createMission(args) };
       case "overdrive_plan": {
-        const { missionId, ...spec } = args;
-        return store.planMission(missionId, { ...spec, fleet: fleetOverride });
+        if (Object.hasOwn(args, "privateDir") && args.privateDir !== undefined) {
+          throw new Error("PRIVATE_DIR_FORBIDDEN: privateDir cannot be supplied via overdrive_plan.");
+        }
+        return store.planMission(args.missionId, {
+          ...(args.sharedContracts !== undefined ? { sharedContracts: args.sharedContracts } : {}),
+          ...(args.lanes !== undefined ? { lanes: args.lanes } : {}),
+          ...(args.gates !== undefined ? { gates: args.gates } : {}),
+          ...(args.routingMode !== undefined ? { routingMode: args.routingMode } : {}),
+          ...(args.activeHarness !== undefined ? { activeHarness: args.activeHarness } : {}),
+          ...(args.privateHoldoutRef !== undefined ? { privateHoldoutRef: args.privateHoldoutRef } : {}),
+          fleet: fleetOverride,
+        });
       }
       case "overdrive_freeze": {
         let mission = store.freezeContracts(args.missionId, { allowDirtyContracts: Boolean(args.allowDirtyContracts) });
@@ -554,10 +564,11 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           useAipc: Boolean(args.useAipc),
         });
       case "overdrive_gate": {
+        const cleanupRequested = Boolean(args.cleanupWorktrees);
         if (args.gateId) {
           return runMissionGate(store, args.missionId, args.gateId, {
             timeoutMs: args.timeoutMs,
-            cleanupAfterPass: Boolean(args.cleanupWorktrees),
+            cleanupAfterPass: cleanupRequested,
           });
         }
         const m = store.requireMission(args.missionId);
@@ -572,11 +583,11 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           latest = r.mission;
           if (!r.result.ok && g.required) break;
         }
-        if (args.cleanupWorktrees && latest.state === "completed") {
-          cleanupWorktrees(store, args.missionId);
-          latest = store.getMission(args.missionId);
-        }
-        return { results, mission: latest };
+        return {
+          results,
+          mission: latest,
+          ...(cleanupRequested ? { cleanupSkippedReason: "unintegrated_gate_only" } : {}),
+        };
       }
       case "overdrive_escalate": {
         let mission = store.requireMission(args.missionId);
@@ -605,7 +616,9 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           cleanupWorktrees: parseStrictBool(args.cleanupWorktrees, false),
           runGates: parseStrictBool(args.runGates, true),
           runHoldouts: parseStrictBool(args.runHoldouts, true),
-          promoteToRepoRoot: parseStrictBool(args.promoteToRepoRoot, true),
+          ...(args.promoteToRepoRoot !== undefined && args.promoteToRepoRoot !== null
+            ? { promoteToRepoRoot: parseStrictBool(args.promoteToRepoRoot, false) }
+            : {}),
           ...(Array.isArray(args.ignoreUntrackedGlobs) ? { ignoreUntrackedGlobs: args.ignoreUntrackedGlobs } : {}),
           ...(Number.isFinite(args.timeoutMs) ? { timeoutMs: args.timeoutMs } : {}),
         });

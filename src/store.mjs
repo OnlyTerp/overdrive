@@ -10,8 +10,11 @@ import { defaultDataDir } from "./paths.mjs";
 import {
   extractPrivateHoldoutFields,
   loadPrivateHoldout,
-  savePrivateHoldout,
+  PRIVATE_HOLDOUT_REF_RE,
+  privateHoldoutPath,
+  replacePrivateHoldouts,
   stripPrivateRatchetFields,
+  validateHoldoutSpec,
 } from "./ratchet.mjs";
 import { detectFleet, resolveMissionRouting, ROUTING_MODES } from "./routing.mjs";
 import { POD_TOURNAMENT_DDL } from "./pod-tournament.mjs";
@@ -650,14 +653,24 @@ export class OverdriveStore extends EventEmitter {
     const ratchetErrors = [];
     for (const l of check.normalized.lanes) {
       if (l.ratchet !== undefined) {
-        const rChk = validateRatchetSpec(l.ratchet, { allowHoldout: true });
+        const privChk = extractPrivateHoldoutFields(l.ratchet);
+        const rChk = validateRatchetSpec(l.ratchet, { allowHoldout: Boolean(privChk) });
         if (!rChk.ok) ratchetErrors.push(`Lane "${l.id}": ${rChk.errors.join("; ")}`);
+        if (privChk) {
+          const hChk = validateHoldoutSpec(privChk);
+          if (!hChk.ok) ratchetErrors.push(`Lane "${l.id}": ${hChk.errors.join("; ")}`);
+        }
       }
     }
     for (const g of check.normalized.gates) {
       if (g.ratchet !== undefined) {
-        const rChk = validateRatchetSpec(g.ratchet, { allowHoldout: true });
+        const privChk = extractPrivateHoldoutFields(g.ratchet);
+        const rChk = validateRatchetSpec(g.ratchet, { allowHoldout: Boolean(privChk) });
         if (!rChk.ok) ratchetErrors.push(`Gate "${g.id}": ${rChk.errors.join("; ")}`);
+        if (privChk) {
+          const hChk = validateHoldoutSpec(privChk);
+          if (!hChk.ok) ratchetErrors.push(`Gate "${g.id}": ${hChk.errors.join("; ")}`);
+        }
       }
     }
     if (ratchetErrors.length > 0) {
@@ -668,26 +681,96 @@ export class OverdriveStore extends EventEmitter {
     const nextHarness = activeHarness || m.activeHarness;
     const resolved = resolveMissionRouting({ routingMode: nextMode, activeHarness: nextHarness }, check.normalized.lanes, fleet || detectFleet());
     const rawById = new Map(lanes.map((l) => [String(l?.id || "").trim(), l]));
+    const rawGateById = new Map((gates || []).map((g) => [String(g?.id || "").trim(), g]));
     const now = iso();
 
-    // Import any pre-extracted coordinator-private holdouts referenced by privateHoldoutRef BEFORE inline overrides.
-    const importedHoldouts =
-      typeof privateHoldoutRef === "string" && privateHoldoutRef.trim()
-        ? loadPrivateHoldout(privateHoldoutRef.trim(), null, privateDir)
-        : null;
+    // Enforce git-repo containment on privateDir before mutating SQLite or disk.
+    privateHoldoutPath(m.id, privateDir);
+
+    // Fail-closed import and validation of pre-extracted coordinator-private holdouts.
+    const nextHoldoutMap = {};
+    if (privateHoldoutRef !== null && privateHoldoutRef !== undefined) {
+      const trimmedRef = typeof privateHoldoutRef === "string" ? privateHoldoutRef.trim() : "";
+      if (!trimmedRef || !PRIVATE_HOLDOUT_REF_RE.test(trimmedRef)) {
+        return {
+          ok: false,
+          errors: [
+            `INVALID_PRIVATE_HOLDOUT_REF: privateHoldoutRef "${String(privateHoldoutRef)}" must match ${PRIVATE_HOLDOUT_REF_RE}.`,
+          ],
+          collisions: [],
+          mission: m,
+        };
+      }
+      let importedHoldouts = null;
+      try {
+        importedHoldouts = loadPrivateHoldout(trimmedRef, null, privateDir);
+      } catch (err) {
+        if (err?.code === "PRIVATE_DIR_IN_GIT_REPO") throw err;
+        return {
+          ok: false,
+          errors: [`INVALID_PRIVATE_HOLDOUT_REF: failed to load "${trimmedRef}": ${err?.message || err}`],
+          collisions: [],
+          mission: m,
+        };
+      }
+      if (!importedHoldouts || typeof importedHoldouts !== "object" || Array.isArray(importedHoldouts)) {
+        return {
+          ok: false,
+          errors: [`MISSING_PRIVATE_HOLDOUT_REF: privateHoldoutRef "${trimmedRef}" was not found.`],
+          collisions: [],
+          mission: m,
+        };
+      }
+      const allowedHoldoutKeys = new Set([
+        "mission",
+        ...check.normalized.lanes.map((l) => `lane:${l.id}`),
+        ...check.normalized.gates.map((g) => `gate:${g.id}`),
+      ]);
+      const holdoutErrors = [];
+      for (const [hKey, hSpec] of Object.entries(importedHoldouts)) {
+        if (!allowedHoldoutKeys.has(hKey)) {
+          holdoutErrors.push(
+            `INVALID_HOLDOUT_KEY: imported holdout key "${hKey}" is outside planned topology (allowed: mission, lane:<id>, gate:<id>).`,
+          );
+          continue;
+        }
+        if (!hSpec || typeof hSpec !== "object" || Array.isArray(hSpec)) {
+          holdoutErrors.push(`INVALID_HOLDOUT_SPEC: imported holdout "${hKey}" must be a plain object.`);
+          continue;
+        }
+        const rChk = validateRatchetSpec(hSpec, { allowHoldout: true });
+        if (!rChk.ok) {
+          holdoutErrors.push(`INVALID_HOLDOUT_SPEC ("${hKey}"): ${rChk.errors.join("; ")}`);
+          continue;
+        }
+        const hChk = validateHoldoutSpec(hSpec);
+        if (!hChk.ok) {
+          holdoutErrors.push(`INVALID_HOLDOUT_SPEC ("${hKey}"): ${hChk.errors.join("; ")}`);
+          continue;
+        }
+        nextHoldoutMap[hKey] = hSpec;
+      }
+      if (holdoutErrors.length > 0) {
+        return { ok: false, errors: holdoutErrors, collisions: [], mission: m };
+      }
+    }
+
+    // Merge inline lane/gate private holdout overrides over any imported entries.
+    for (const l of resolved.lanes) {
+      const raw = rawById.get(l.id) || {};
+      const privLane = extractPrivateHoldoutFields(raw.ratchet || l.ratchet);
+      if (privLane) nextHoldoutMap[`lane:${l.id}`] = privLane;
+    }
+    for (const g of check.normalized.gates) {
+      const rawGate = rawGateById.get(g.id) || {};
+      const privGate = extractPrivateHoldoutFields(rawGate.ratchet || g.ratchet);
+      if (privGate) nextHoldoutMap[`gate:${g.id}`] = privGate;
+    }
 
     this.tx(() => {
       this.db.prepare("DELETE FROM contracts WHERE mission_id=?").run(m.id);
       this.db.prepare("DELETE FROM lanes WHERE mission_id=?").run(m.id);
       this.db.prepare("DELETE FROM gates WHERE mission_id=?").run(m.id);
-
-      if (importedHoldouts && typeof importedHoldouts === "object" && !Array.isArray(importedHoldouts)) {
-        for (const [hKey, hSpec] of Object.entries(importedHoldouts)) {
-          if (hKey && hSpec && typeof hSpec === "object" && !Array.isArray(hSpec)) {
-            savePrivateHoldout(m.id, hKey, hSpec, privateDir);
-          }
-        }
-      }
 
       const cStmt = this.db.prepare("INSERT INTO contracts(mission_id, path, description, sha256, frozen_at) VALUES(?,?,?,NULL,NULL)");
       for (const c of check.normalized.sharedContracts) {
@@ -697,13 +780,10 @@ export class OverdriveStore extends EventEmitter {
       const lStmt = this.db.prepare(
         "INSERT INTO lanes(mission_id, id, title, brief, complexity, owned_globs_json, verify_cmd, offload, worker_json, verifier_json, head_sha, telemetry_json, synthetic_diff_json, lane_config_json, status, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)",
       );
-      const rawGateById = new Map((gates || []).map((g) => [String(g?.id || "").trim(), g]));
       for (const l of resolved.lanes) {
         const raw = rawById.get(l.id) || {};
         const initialTel = normalizeLaneTelemetry(raw.telemetry || raw, l.worker, null, {});
         const laneCfg = extractPublicLaneConfig(l);
-        const privLane = extractPrivateHoldoutFields(raw.ratchet || l.ratchet);
-        if (privLane) savePrivateHoldout(m.id, `lane:${l.id}`, privLane, privateDir);
         lStmt.run(
           m.id,
           l.id,
@@ -725,10 +805,7 @@ export class OverdriveStore extends EventEmitter {
 
       const gStmt = this.db.prepare("INSERT INTO gates(mission_id, id, title, cmd, offload, required, gate_config_json, status, updated_at) VALUES(?,?,?,?,?,?,?, 'pending', ?)");
       for (const g of check.normalized.gates) {
-        const rawGate = rawGateById.get(g.id) || {};
         const gateCfg = extractPublicGateConfig(g);
-        const privGate = extractPrivateHoldoutFields(rawGate.ratchet || g.ratchet);
-        if (privGate) savePrivateHoldout(m.id, `gate:${g.id}`, privGate, privateDir);
         gStmt.run(m.id, g.id, g.title, g.cmd, g.offload, g.required ? 1 : 0, gateCfg ? JSON.stringify(gateCfg) : null, now);
       }
 
@@ -812,6 +889,9 @@ export class OverdriveStore extends EventEmitter {
           },
         },
       );
+
+      // Atomically replace or clear mission private holdouts on disk after all DB writes succeed.
+      replacePrivateHoldouts(m.id, nextHoldoutMap, privateDir);
     });
 
     return {

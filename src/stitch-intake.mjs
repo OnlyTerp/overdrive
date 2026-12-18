@@ -10,6 +10,7 @@ import { DEFAULT_SLOT_LIMITS } from "./compute.mjs";
 import { fileMatchesGlob, globOverlaps, normalizeRelPattern, validateTopology } from "./partition.mjs";
 import { defaultAipcScript } from "./paths.mjs";
 import { detectFleet, resolveMissionRouting, ROUTING_MODES } from "./routing.mjs";
+import { PROTECTED_HARNESS_PATHS } from "./rsi.mjs";
 import { SCHEMA_VERSION } from "./ui-contracts.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -136,13 +137,16 @@ export const STITCH_WORKSPACE_BANLIST_RULES = Object.freeze({
   ]),
 });
 
-const PROTECTED_GLOBS = Object.freeze([
-  "checks/rsi-benchmark.mjs",
-  "checks/ui-security.mjs",
-  ".github/workflows/**",
-  "package.json",
-  "package-lock.json",
-]);
+const PROTECTED_GLOBS = Object.freeze(
+  Array.from(
+    new Set([
+      ...PROTECTED_HARNESS_PATHS,
+      ".github/workflows/**",
+      "package.json",
+      "package-lock.json",
+    ]),
+  ),
+);
 
 export function defaultStitchPulsePath() {
   if (process.env.OVERDRIVE_STITCH_PULSE) return path.resolve(process.env.OVERDRIVE_STITCH_PULSE);
@@ -665,6 +669,7 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
     return {
       path: normalizeRelPattern(rawPath),
       description: typeof c === "object" && c?.description ? String(c.description) : "",
+      ...(typeof c === "object" && c?.repo ? { repo: String(c.repo).trim() } : {}),
     };
   });
 
@@ -673,9 +678,12 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
   const contractBlocked = [];
 
   for (const cand of candidates) {
-    // 1. Check frozen sharedContracts overlap first.
+    const candRepoKey = String(cand.repo || "").trim().toLowerCase();
+
+    // 1. Check frozen sharedContracts overlap first (scoped by repo when contract specifies repo).
     const contractHits = [];
     for (const c of normContracts) {
+      if (c.repo && c.repo.toLowerCase() !== candRepoKey) continue;
       for (const g of cand.ownedGlobs) {
         if (fileMatchesGlob(c.path, g) || g.startsWith(`${c.path}/`)) {
           contractHits.push({
@@ -683,6 +691,7 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
             contract: c.path,
             laneId: cand.laneId,
             glob: g,
+            repo: cand.repo,
             message: `Candidate lane "${cand.laneId}" glob "${g}" overlaps frozen sharedContract "${c.path}".`,
           });
         }
@@ -694,7 +703,7 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
       continue;
     }
 
-    // 2. Greedy placement into earliest wave with ZERO pairwise glob overlaps against all lanes in that wave.
+    // 2. Greedy placement into earliest wave with ZERO pairwise glob overlaps within the same repository.
     let targetWaveIdx = 0;
     const blockingLaneIds = [];
     while (true) {
@@ -702,6 +711,8 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
       if (!existingWave) break;
       const overlapsInWave = [];
       for (const other of existingWave.lanes) {
+        const otherRepoKey = String(other.repo || "").trim().toLowerCase();
+        if (otherRepoKey !== candRepoKey) continue;
         for (const ga of other.ownedGlobs) {
           for (const gb of cand.ownedGlobs) {
             if (globOverlaps(ga, gb)) {
@@ -714,7 +725,7 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
                 globB: gb,
                 workspaceSlug: cand.workspaceSlug,
                 repo: cand.repo,
-                message: `Lane "${cand.laneId}" (${gb}) overlaps higher-ranked lane "${other.id}" (${ga}); serialized to wave ${targetWaveIdx + 1}.`,
+                message: `Lane "${cand.laneId}" (${gb}) overlaps higher-ranked lane "${other.id}" (${ga}) in repo "${cand.repo}"; serialized to wave ${targetWaveIdx + 1}.`,
               });
             }
           }
@@ -734,6 +745,7 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
       waves[targetWaveIdx] = { wave: targetWaveIdx, lanes: [] };
     }
 
+    const baseApprovalReasons = [...cand.approvalReasons];
     const laneSpec = {
       id: cand.laneId,
       title: cand.title,
@@ -751,9 +763,11 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
       sourceKind: cand.sourceKind,
       scopeInferred: cand.scopeInferred,
       protectedHits: cand.protectedHits,
+      baseRequiresHumanApproval: cand.requiresHumanApproval,
+      baseApprovalReasons,
       requiresHumanApproval: cand.requiresHumanApproval || targetWaveIdx > 0,
       approvalReasons: [
-        ...cand.approvalReasons,
+        ...baseApprovalReasons,
         ...(targetWaveIdx > 0 ? [`serialized_overlap_wave_${targetWaveIdx}`] : []),
       ],
       dependsOn: blockingLaneIds,
@@ -763,25 +777,34 @@ function scheduleDisjointWaves(candidates, sharedContracts, gates) {
     waves[targetWaveIdx].lanes.push(laneSpec);
   }
 
-  // Mechanically validate EVERY wave via Overdrive's validateTopology().
+  // Mechanically validate EVERY wave PER REPOSITORY via Overdrive's validateTopology().
   const validatedWaves = waves.map((w) => {
-    const topoLanes = w.lanes.map((l) => ({
-      id: l.id,
-      title: l.title,
-      brief: l.brief,
-      complexity: l.complexity,
-      ownedGlobs: l.ownedGlobs,
-      verifyCmd: l.verifyCmd,
-      offload: l.offload,
-    }));
-    const validation = validateTopology({
-      sharedContracts: normContracts,
-      lanes: topoLanes,
-      gates,
-    });
-    if (!validation.ok) {
-      const detail = [...validation.errors, ...validation.collisions.map((c) => c.message)].join("; ");
-      throw new Error(`STITCH_INTAKE_TOPOLOGY_INVALID: wave ${w.wave} failed validateTopology: ${detail}`);
+    const byRepo = new Map();
+    for (const l of w.lanes) {
+      const rKey = String(l.repo || "").trim().toLowerCase();
+      if (!byRepo.has(rKey)) byRepo.set(rKey, []);
+      byRepo.get(rKey).push(l);
+    }
+    for (const [rKey, repoLanes] of byRepo.entries()) {
+      const repoContracts = normContracts.filter((c) => !c.repo || c.repo.toLowerCase() === rKey);
+      const topoLanes = repoLanes.map((l) => ({
+        id: l.id,
+        title: l.title,
+        brief: l.brief,
+        complexity: l.complexity,
+        ownedGlobs: l.ownedGlobs,
+        verifyCmd: l.verifyCmd,
+        offload: l.offload,
+      }));
+      const validation = validateTopology({
+        sharedContracts: repoContracts,
+        lanes: topoLanes,
+        gates,
+      });
+      if (!validation.ok) {
+        const detail = [...validation.errors, ...validation.collisions.map((c) => c.message)].join("; ");
+        throw new Error(`STITCH_INTAKE_TOPOLOGY_INVALID: wave ${w.wave} (${repoLanes[0]?.repo || rKey}) failed validateTopology: ${detail}`);
+      }
     }
     return {
       wave: w.wave,
@@ -928,10 +951,14 @@ export async function runStitchIntake({
     if (!rec || typeof rec !== "object") continue;
 
     const ws = resolveWorkspaceForRecord(rec, wsIndex);
+    const isUnregisteredWorkspace = !ws;
     const workspaceSlug = ws?.slug || String(rec.workspaceSlug || rec.workspace || rec.slug || "unassigned").trim();
     if (filterSlugs && !filterSlugs.has(workspaceSlug.toLowerCase())) continue;
 
-    const autonomy = normalizeAutonomyLevel(ws?.autonomy, rec.autonomyLevel, rec.autonomy);
+    // Fail closed on unregistered workspaces: never allow untrusted records to self-declare CREATE_ASSETS.
+    const autonomy = isUnregisteredWorkspace
+      ? "CREATE_SUGGESTIONS"
+      : normalizeAutonomyLevel(ws.autonomy, rec.autonomyLevel, rec.autonomy);
     const repo = String(rec.repo || ws?.repos?.[0] || workspaceSlug).trim();
     const candidateId = String(rec.id || rec.insightId || rec.insight_id || rec.receiptId || sourceFile.replace(/\.json$/i, "")).trim();
     const title = String(rec.title || candidateId).trim();
@@ -951,11 +978,18 @@ export async function runStitchIntake({
       fallbackGlob,
     );
 
+    const inferredVerifyCmd = inferVerifyCmdForWorkspace(workspaceSlug, repo);
+    const rawVerifyCmd = rec.verifyCmd !== undefined && rec.verifyCmd !== null ? String(rec.verifyCmd).trim() : "";
+    const hasCustomVerifyCmd = Boolean(rawVerifyCmd && rawVerifyCmd !== inferredVerifyCmd);
+    const verifyCmd = rawVerifyCmd || inferredVerifyCmd;
+
     const protectedHits = touchesProtectedPaths(ownedGlobs);
     const approvalReasons = [];
+    if (isUnregisteredWorkspace) approvalReasons.push("unregistered_workspace");
     if (autonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
     if (protectedHits.length > 0) approvalReasons.push("touches_protected_files");
     if (invalidGlobs.length > 0) approvalReasons.push("invalid_glob_sanitized");
+    if (hasCustomVerifyCmd) approvalReasons.push("custom_verify_cmd");
     if (rec.requiresHumanApproval === true || rec.approvalRequired === true) {
       approvalReasons.push("explicitly_approval_gated");
     }
@@ -980,7 +1014,7 @@ export async function runStitchIntake({
       protectedHits,
       complexity: rec.complexity || (priority === "P0" ? "hard" : priority === "P1" ? "hard" : "standard"),
       offload: rec.offload || "auto",
-      verifyCmd: String(rec.verifyCmd || inferVerifyCmdForWorkspace(workspaceSlug, repo)).trim(),
+      verifyCmd,
       brief: description ? `${title}\n\n${description}` : title,
       preBanlistHits: rec.banlist_hits || rec.banlistHits || [],
       requiresHumanApproval: approvalReasons.length > 0,
@@ -1070,18 +1104,30 @@ export async function runStitchIntake({
         explicitGlobs.length > 0 ? explicitGlobs : textHints,
         fallbackGlob,
       );
+      const itemRepo = String(item.repo || repo).trim();
+      const itemAutonomy = normalizeAutonomyLevel(ws.autonomy, item.autonomyLevel, item.autonomy);
+      const inferredVerifyCmd = inferVerifyCmdForWorkspace(ws.slug, itemRepo);
+      const rawVerifyCmd = item.verifyCmd !== undefined && item.verifyCmd !== null ? String(item.verifyCmd).trim() : "";
+      const hasCustomVerifyCmd = Boolean(rawVerifyCmd && rawVerifyCmd !== inferredVerifyCmd);
+      const verifyCmd = rawVerifyCmd || inferredVerifyCmd;
+
       const protectedHits = touchesProtectedPaths(ownedGlobs);
       const approvalReasons = [];
-      if (ws.autonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
+      if (itemAutonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
       if (protectedHits.length > 0) approvalReasons.push("touches_protected_files");
+      if (invalidGlobs.length > 0) approvalReasons.push("invalid_glob_sanitized");
+      if (hasCustomVerifyCmd) approvalReasons.push("custom_verify_cmd");
+      if (item.requiresHumanApproval === true || item.approvalRequired === true) {
+        approvalReasons.push("explicitly_approval_gated");
+      }
 
       workspacesWithConcreteCandidates.add(ws.slug);
       pushCandidate({
         candidateId,
         workspaceSlug: ws.slug,
         workspaceId: ws.workspaceId,
-        repo,
-        autonomy: ws.autonomy,
+        repo: itemRepo,
+        autonomy: itemAutonomy,
         title,
         description,
         state: "ACTIVE",
@@ -1095,7 +1141,7 @@ export async function runStitchIntake({
         protectedHits,
         complexity: priority === "P0" ? "hard" : "standard",
         offload: "auto",
-        verifyCmd: inferVerifyCmdForWorkspace(ws.slug, repo),
+        verifyCmd,
         brief: description ? `${title}\n\n${description}` : title,
         preBanlistHits: item.banlist_hits || [],
         requiresHumanApproval: approvalReasons.length > 0,
@@ -1250,47 +1296,7 @@ export async function runStitchIntake({
     };
   });
 
-  const wave0 = routedWaves[0] || {
-    wave: 0,
-    parallel: true,
-    laneCount: 0,
-    validation: { ok: true, errors: [], collisions: [] },
-    lanes: [],
-    routingWarnings: [],
-  };
-
-  // Emit strict Overdrive-compatible missionTopology for Wave 0 (guaranteed 0 collisions!).
-  const missionTopologyLanes = wave0.lanes.map((l) => ({
-    id: l.id,
-    title: l.title,
-    brief: l.brief,
-    complexity: l.complexity,
-    ownedGlobs: l.ownedGlobs,
-    verifyCmd: l.verifyCmd,
-    offload: l.offload,
-    worker: l.worker,
-    verifier: l.verifier,
-    effectiveOffload: l.effectiveOffload,
-  }));
-
-  const finalTopologyValidation =
-    missionTopologyLanes.length > 0
-      ? validateTopology({
-          sharedContracts: scheduled.sharedContracts,
-          lanes: missionTopologyLanes,
-          gates: defaultGates,
-        })
-      : { ok: true, errors: [], collisions: [] };
-
-  if (!finalTopologyValidation.ok) {
-    const detail = [
-      ...finalTopologyValidation.errors,
-      ...finalTopologyValidation.collisions.map((c) => c.message),
-    ].join("; ");
-    throw new Error(`STITCH_INTAKE_TOPOLOGY_INVALID: ${detail}`);
-  }
-
-  // 7. Build deterministic crash-resumable intakeId & checkpoint state.
+  // 7. Build deterministic crash-resumable intakeId & load checkpoint BEFORE projecting executable waves/topologies.
   const generatedAt = now instanceof Date ? now.toISOString() : typeof now === "string" ? now : new Date().toISOString();
   const deterministicSeed = {
     pulseCycle: pulseObj.cycle ?? null,
@@ -1316,18 +1322,30 @@ export async function runStitchIntake({
   const completedSet = new Set(completedLaneIds);
   const firstPendingWave = routedWaves.find((w) => w.lanes.some((l) => !completedSet.has(l.id)))?.wave ?? routedWaves.length;
 
-  // 8. Build 1-click approval manifest cleanly separating auto-executable safe lanes from human-approval-gated actions.
+  // 8. Build 1-click approval manifest cleanly separating auto-executable safe lanes in firstPendingWave
+  //    from human-approval-gated actions, excluding already-completed lanes on resume.
   const autoExecutableLanes = [];
   const approvalGatedActions = [];
+  const activeExecutableRawLanes = [];
 
   for (const w of routedWaves) {
     for (const lane of w.lanes) {
+      if (completedSet.has(lane.id)) continue;
+
+      const unmetDeps = (lane.dependsOn || []).filter((depId) => !completedSet.has(depId));
+      const baseRequiresHumanApproval =
+        lane.baseRequiresHumanApproval !== undefined ? Boolean(lane.baseRequiresHumanApproval) : Boolean(lane.requiresHumanApproval);
+      const baseReasons = Array.isArray(lane.baseApprovalReasons) ? [...lane.baseApprovalReasons] : [...(lane.approvalReasons || [])];
+
       const isAutoSafe =
-        w.wave === 0 &&
+        w.wave === firstPendingWave &&
+        unmetDeps.length === 0 &&
         lane.autonomy === "CREATE_ASSETS" &&
-        !lane.requiresHumanApproval &&
+        !baseRequiresHumanApproval &&
         lane.protectedHits.length === 0;
+
       if (isAutoSafe) {
+        activeExecutableRawLanes.push(lane);
         autoExecutableLanes.push({
           laneId: lane.id,
           candidateId: lane.candidateId,
@@ -1346,9 +1364,16 @@ export async function runStitchIntake({
           requiresHumanApproval: false,
         });
       } else {
+        const reasons = [...baseReasons];
+        if (w.wave > firstPendingWave && !reasons.includes(`serialized_overlap_wave_${w.wave}`)) {
+          reasons.push(`serialized_overlap_wave_${w.wave}`);
+        }
+        if (unmetDeps.length > 0 && !reasons.includes("unmet_wave_dependencies")) {
+          reasons.push("unmet_wave_dependencies");
+        }
         approvalGatedActions.push({
           actionId: `lane:${lane.id}`,
-          kind: w.wave > 0 ? "serialized_lane" : "gated_lane",
+          kind: w.wave > firstPendingWave ? "serialized_lane" : "gated_lane",
           laneId: lane.id,
           candidateId: lane.candidateId,
           workspaceSlug: lane.workspaceSlug,
@@ -1363,7 +1388,7 @@ export async function runStitchIntake({
           verifyCmd: lane.verifyCmd,
           executionClass: "approval_gated",
           requiresHumanApproval: true,
-          reasons: lane.approvalReasons.length > 0 ? lane.approvalReasons : ["human_approval_required"],
+          reasons: reasons.length > 0 ? reasons : ["human_approval_required"],
         });
       }
     }
@@ -1397,20 +1422,135 @@ export async function runStitchIntake({
     });
   }
 
-  const missionTopology = {
-    title: `Stitch Autonomous Intake (${intakeId})`,
-    goal: `Execute Wave 0 disjoint Boss-Fight lanes from Stitch RSI Cycle #${pulseObj.cycle ?? "?"} across ${activeWorkspaces.length} workspace(s)`,
-    routingMode: normRoutingMode,
-    activeHarness: normHarness,
-    sharedContracts: scheduled.sharedContracts,
-    lanes: missionTopologyLanes,
-    gates: defaultGates,
-    validation: {
-      ok: true,
-      errors: [],
-      collisions: [],
-    },
-  };
+  // 9. Project ONLY auto-safe, non-completed lanes from firstPendingWave into per-repository missionTopologies.
+  const repoGroups = new Map(); // lowerRepo -> { repo, lanes: [] }
+  for (const l of activeExecutableRawLanes) {
+    const rawRepo = String(l.repo || l.workspaceSlug || "unknown").trim();
+    const repoKey = rawRepo.toLowerCase();
+    if (!repoGroups.has(repoKey)) {
+      repoGroups.set(repoKey, { repo: rawRepo, lanes: [] });
+    }
+    repoGroups.get(repoKey).lanes.push({
+      id: l.id,
+      title: l.title,
+      brief: l.brief,
+      complexity: l.complexity,
+      ownedGlobs: l.ownedGlobs,
+      verifyCmd: l.verifyCmd,
+      offload: l.offload,
+      repo: rawRepo,
+      workspaceSlug: l.workspaceSlug,
+      autonomy: l.autonomy,
+      requiresHumanApproval: false,
+      worker: l.worker,
+      verifier: l.verifier,
+      effectiveOffload: l.effectiveOffload,
+    });
+  }
+
+  const sortedRepoGroups = [...repoGroups.values()].sort((a, b) => cmpAscii(a.repo, b.repo));
+  const missionTopologies = {};
+  for (const grp of sortedRepoGroups) {
+    const rKey = grp.repo.toLowerCase();
+    const repoContracts = scheduled.sharedContracts.filter((c) => !c.repo || c.repo.toLowerCase() === rKey);
+    const repoValidation = validateTopology({
+      sharedContracts: repoContracts,
+      lanes: grp.lanes,
+      gates: defaultGates,
+    });
+    if (!repoValidation.ok) {
+      const detail = [
+        ...repoValidation.errors,
+        ...repoValidation.collisions.map((c) => c.message),
+      ].join("; ");
+      throw new Error(`STITCH_INTAKE_TOPOLOGY_INVALID (${grp.repo}): ${detail}`);
+    }
+    const workspaceSlugs = Array.from(new Set(grp.lanes.map((l) => l.workspaceSlug))).sort(cmpAscii);
+    missionTopologies[grp.repo] = {
+      title: `Stitch Autonomous Intake (${intakeId}) [${grp.repo}]`,
+      goal: `Execute Wave ${firstPendingWave} auto-safe disjoint Boss-Fight lanes for ${grp.repo} from Stitch RSI Cycle #${pulseObj.cycle ?? "?"}`,
+      repo: grp.repo,
+      workspaceSlugs,
+      wave: firstPendingWave,
+      routingMode: normRoutingMode,
+      activeHarness: normHarness,
+      sharedContracts: repoContracts,
+      lanes: grp.lanes,
+      gates: defaultGates,
+      validation: {
+        ok: true,
+        errors: [],
+        collisions: [],
+      },
+    };
+  }
+
+  const executableRepos = Object.keys(missionTopologies);
+  let missionTopology;
+  if (executableRepos.length === 1) {
+    const onlyRepo = executableRepos[0];
+    const onlyTopo = missionTopologies[onlyRepo];
+    missionTopology = {
+      title: `Stitch Autonomous Intake (${intakeId})`,
+      goal: `Execute Wave ${firstPendingWave} auto-safe disjoint Boss-Fight lanes for ${onlyRepo} from Stitch RSI Cycle #${pulseObj.cycle ?? "?"}`,
+      repo: onlyRepo,
+      wave: firstPendingWave,
+      multiRepo: false,
+      routingMode: normRoutingMode,
+      activeHarness: normHarness,
+      sharedContracts: onlyTopo.sharedContracts,
+      lanes: onlyTopo.lanes,
+      gates: defaultGates,
+      validation: {
+        ok: true,
+        errors: [],
+        collisions: [],
+      },
+    };
+  } else if (executableRepos.length > 1) {
+    missionTopology = {
+      title: `Stitch Autonomous Intake (${intakeId})`,
+      goal: `Multiple repositories (${executableRepos.join(", ")}) have executable lanes in Wave ${firstPendingWave}; run each entry in missionTopologies[repo] independently.`,
+      wave: firstPendingWave,
+      multiRepo: true,
+      repos: executableRepos,
+      note: `Top-level missionTopology.lanes is intentionally empty because ${executableRepos.length} repositories (${executableRepos.join(", ")}) have active auto-safe lanes; execute per-repository topologies from missionTopologies.`,
+      routingMode: normRoutingMode,
+      activeHarness: normHarness,
+      sharedContracts: scheduled.sharedContracts,
+      lanes: [],
+      gates: defaultGates,
+      validation: {
+        ok: true,
+        errors: [],
+        collisions: [],
+      },
+    };
+  } else {
+    missionTopology = {
+      title: `Stitch Autonomous Intake (${intakeId})`,
+      goal:
+        firstPendingWave >= routedWaves.length
+          ? `All scheduled waves from Stitch RSI Cycle #${pulseObj.cycle ?? "?"} are completed in the resume checkpoint.`
+          : `No auto-executable lanes remain in Wave ${firstPendingWave}; remaining actions require human approval.`,
+      wave: firstPendingWave,
+      multiRepo: false,
+      note:
+        firstPendingWave >= routedWaves.length
+          ? "All scheduled lanes are already completed in resumeState.completedLaneIds."
+          : "No auto-executable lanes remain in the active pending wave; inspect approvalManifest.approvalGatedActions.",
+      routingMode: normRoutingMode,
+      activeHarness: normHarness,
+      sharedContracts: scheduled.sharedContracts,
+      lanes: [],
+      gates: defaultGates,
+      validation: {
+        ok: true,
+        errors: [],
+        collisions: [],
+      },
+    };
+  }
 
   const result = {
     schemaVersion: SCHEMA_VERSION,
@@ -1435,7 +1575,9 @@ export async function runStitchIntake({
       banlistFiltered: filteredBanlist.length,
       lowPriorityFiltered: filteredLowPriority.length,
       resolvedFiltered: filteredResolved.length,
-      parallelWave0Lanes: missionTopologyLanes.length,
+      parallelWave0Lanes: activeExecutableRawLanes.length,
+      pendingWave: firstPendingWave,
+      reposWithExecutableLanes: executableRepos.length,
       totalWaves: routedWaves.length,
       serializedWaves: Math.max(0, routedWaves.length - 1),
       overlapConflictsSerialized: scheduled.serializedConflicts.filter((c) => c.kind === "lane_lane_overlap").length,
@@ -1466,6 +1608,7 @@ export async function runStitchIntake({
     },
     serializedConflicts: scheduled.serializedConflicts,
     waves: routedWaves,
+    missionTopologies,
     missionTopology,
     resumeState: {
       resumable: true,

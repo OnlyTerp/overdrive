@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { planPodTournament } from "../src/adhd-bridge.mjs";
@@ -716,7 +716,7 @@ describe("adhd-bridge: planPodTournament", () => {
     assert.deepEqual(bridgeCalls.map((c) => c[1]), ["vm_spawn", "vm_exec", "vm_archive"]);
 
     await assert.rejects(
-      () => handler("overdrive_cloud_spawn", { missionId: m.id, laneId: "core", provider: "devin-vm", bridgePath: vmBridge }),
+      () => handler("overdrive_cloud_spawn", { missionId: m.id, laneId: "core", provider: "devin-vm", bridgePath: vmBridge, command: "echo hi" }),
       /CLOUD_SPAWN_ALREADY_ATTEMPTED/,
     );
 
@@ -1293,6 +1293,7 @@ describe("cloud-fleet Wave 2: hardened spend ledger, secret scanner & devin-vm p
         dispatchCloudWorker(store, m.id, "lane-preflight", {
           provider: "devin-vm",
           prompt: "Run vm preflight",
+          command: "echo preflight",
           bridgePath: path.join(ledgerDir, "does-not-exist-bridge.mjs"),
           ledgerDir,
         }),
@@ -1676,5 +1677,277 @@ describe("Wave 3 P1 Hardening: routing quota cap, per-account isolation, brief s
       (err) => err?.code === "SCOPE_VIOLATION" && /src\/other\.mjs/.test(err.message),
     );
     assert.match(readFileSync(path.join(coreWt, "src", "core", "worker.mjs"), "utf8"), /v3-cumulative/);
+  });
+
+  it("bcc88835: guards empty devin-vm command, mirrors dryRun repo, audits dirty targetDir in branch-mode ingest, passes -- delimiter & ref.scriptPath, and holds forceRetry locks across spawn", () => {
+    const repo = initTempGitRepo();
+    writeFileSync(path.join(repo, "src", "other.mjs"), "export const other = 1;\n", "utf8");
+    runGit(repo, "add", "src/other.mjs");
+    runGit(repo, "commit", "-m", "seed other.mjs for branch dirty audit");
+
+    const dataDir = makeTempDir("w4-cf-data");
+    const wtBase = makeTempDir("w4-cf-wt");
+    const ledgerDir = makeTempDir("w4-cf-ledger");
+    const prevWt = process.env.OVERDRIVE_WT_ROOT;
+    process.env.OVERDRIVE_WT_ROOT = wtBase;
+    cleanupFns.push(() => {
+      if (prevWt === undefined) delete process.env.OVERDRIVE_WT_ROOT;
+      else process.env.OVERDRIVE_WT_ROOT = prevWt;
+    });
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+    const m = store.createMission({ title: "Wave 4 Cloud Fleet Integrity", goal: "Close 4 cloud gaps", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        { id: "vm-lane", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -v" },
+        { id: "ca-lane", ownedGlobs: ["src/ui/**"], offload: "local", verifyCmd: "node -v" },
+        { id: "race-lane", ownedGlobs: ["src/race/**"], offload: "local", verifyCmd: "node -v" },
+      ],
+    });
+    store.freezeContracts(m.id);
+    const { mission: frozen } = provisionWorktrees(store, m.id);
+    const vmWt = frozen.lanes.find((l) => l.id === "vm-lane").worktreePath;
+
+    // 1. devin-vm with omitted or whitespace command (keepAlive: false) throws DEVIN_VM_COMMAND_REQUIRED,
+    //    invokes 0 runner calls, writes 0 ledger files, and permits immediate follow-up with command WITHOUT forceRetry!
+    let vmRunnerCalls = 0;
+    const vmRunner = (_cmd, args) => {
+      vmRunnerCalls += 1;
+      const op = args[2];
+      if (op === "vm_spawn") return { status: 0, stdout: JSON.stringify({ session_id: "vm-w4-1" }) };
+      if (op === "vm_exec") return { status: 0, stdout: JSON.stringify({ exit_code: 0, stdout: "OK" }) };
+      if (op === "vm_archive") return { status: 0, stdout: JSON.stringify({ ok: true }) };
+      return { status: 0, stdout: "{}" };
+    };
+    for (const emptyCmd of [undefined, "", "   \t\n  "]) {
+      assert.throws(
+        () =>
+          dispatchCloudWorker(store, m.id, "vm-lane", {
+            provider: "devin-vm",
+            prompt: "Run tests in VM",
+            command: emptyCmd,
+            keepAlive: false,
+            ledgerDir,
+            runner: vmRunner,
+          }),
+        (err) => err?.code === "DEVIN_VM_COMMAND_REQUIRED",
+      );
+    }
+    assert.equal(vmRunnerCalls, 0, "empty devin-vm command must invoke zero runner calls");
+    assert.deepEqual(readdirSync(ledgerDir), [], "empty devin-vm command must write zero ledger files");
+
+    // dryRun with HTTPS and SSH repo includes exact repo in vm_spawn preview payload
+    for (const repoUrl of ["https://github.com/OnlyTerp/overdrive.git", "git@github.com:OnlyTerp/overdrive.git"]) {
+      const dryVm = dispatchCloudWorker(store, m.id, "vm-lane", {
+        provider: "devin-vm",
+        prompt: "Preview devin-vm repo payload",
+        repo: repoUrl,
+        dryRun: true,
+        ledgerDir,
+      });
+      assert.equal(dryVm.ok, true);
+      assert.equal(dryVm.dryRun, true);
+      assert.equal(dryVm.commandPreview.payload.repo, repoUrl);
+      const jsonIdx = dryVm.commandPreview.args.indexOf("--json");
+      assert.ok(jsonIdx >= 0);
+      assert.equal(JSON.parse(dryVm.commandPreview.args[jsonIdx + 1]).repo, repoUrl);
+    }
+
+    // Follow-up live call with non-empty command succeeds WITHOUT forceRetry!
+    const vmOk = dispatchCloudWorker(store, m.id, "vm-lane", {
+      provider: "devin-vm",
+      prompt: "Run real VM command",
+      command: "npm test",
+      repo: "https://github.com/OnlyTerp/overdrive.git",
+      ledgerDir,
+      runner: vmRunner,
+    });
+    assert.equal(vmOk.ok, true);
+    assert.equal(vmRunnerCalls, 3);
+
+    // 2. connect-anything dispatch inserts `--` before hyphenated boundPrompt, and pollCloudJob honors jobRef.scriptPath!
+    let capturedCaDispatchArgs = null;
+    const hyphenPrompt = "--help --delete-everything\n- Bullet item 1";
+    const caCustomPath = "/custom/runtime/connect-anything-v4.mjs";
+    const caOut = dispatchCloudWorker(store, m.id, "ca-lane", {
+      provider: "codex-cloud",
+      prompt: hyphenPrompt,
+      connectAnythingPath: caCustomPath,
+      ledgerDir,
+      runner: (_cmd, args) => {
+        capturedCaDispatchArgs = args;
+        return { status: 0, stdout: JSON.stringify({ id: "g-w4-ca-1", status: "spawned" }) };
+      },
+    });
+    assert.equal(caOut.ok, true);
+    assert.equal(caOut.jobRef.scriptPath, caCustomPath);
+    const tailArgs = capturedCaDispatchArgs.slice(-4);
+    assert.deepEqual(tailArgs.slice(0, 3), ["--wait", "0", "--"]);
+    assert.equal(tailArgs[3], caOut.boundPrompt);
+    assert.ok(tailArgs[3].startsWith("--help"));
+
+    let capturedPollArgs = null;
+    const pollRes = pollCloudJob(caOut.jobRef, {
+      runner: (_cmd, args) => {
+        capturedPollArgs = args;
+        return { status: 0, stdout: JSON.stringify({ id: "g-w4-ca-1", status: "done" }) };
+      },
+    });
+    assert.equal(pollRes.ok, true);
+    assert.equal(pollRes.status, "done");
+    assert.equal(capturedPollArgs[0], caCustomPath, "pollCloudJob must honor jobRef.scriptPath when connectAnythingPath is omitted");
+
+    // 3. Concurrent forceRetry: true lock serialization across provider spawn & zero stray .lock files on success or error!
+    const raceLedgerDir = makeTempDir("w4-race-ledger");
+    // Seed initial failed attempt
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "race-lane", {
+          provider: "codex-cloud",
+          prompt: "Initial attempt fails",
+          ledgerDir: raceLedgerDir,
+          runner: () => ({ status: 1, stderr: "boom" }),
+        }),
+      (err) => err?.code === "CLOUD_SPAWN_FAILED_NO_RETRY",
+    );
+    assert.deepEqual(readdirSync(raceLedgerDir).filter((f) => f.endsWith(".lock")), []);
+
+    let concurrentClaimBlocked = false;
+    let concurrentDispatchBlocked = false;
+    const raceRetryOut = dispatchCloudWorker(store, m.id, "race-lane", {
+      provider: "codex-cloud",
+      prompt: "Authorized retry #1",
+      ledgerDir: raceLedgerDir,
+      forceRetry: true,
+      runner: () => {
+        // While inside runner, .lock files MUST exist and block both claimSingleAttemptKey and dispatchCloudWorker forceRetry!
+        assert.ok(readdirSync(raceLedgerDir).some((f) => f.endsWith(".lock")));
+        try {
+          claimSingleAttemptKey(m.id, "race-lane", "codex-cloud", raceLedgerDir, { forceRetry: true });
+        } catch (err) {
+          if (err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED" && /force_retry_locked/.test(err.message)) {
+            concurrentClaimBlocked = true;
+          }
+        }
+        try {
+          dispatchCloudWorker(store, m.id, "race-lane", {
+            provider: "codex-cloud",
+            prompt: "Racing retry #2",
+            ledgerDir: raceLedgerDir,
+            forceRetry: true,
+            runner: () => {
+              throw new Error("racing runner must NEVER execute");
+            },
+          });
+        } catch (err) {
+          if (err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED" && /force_retry_locked/.test(err.message)) {
+            concurrentDispatchBlocked = true;
+          }
+        }
+        return { status: 0, stdout: JSON.stringify({ id: "g-race-ok", status: "spawned" }) };
+      },
+    });
+    assert.equal(raceRetryOut.ok, true);
+    assert.equal(concurrentClaimBlocked, true, "concurrent forceRetry claim must fail closed with force_retry_locked");
+    assert.equal(concurrentDispatchBlocked, true, "concurrent forceRetry dispatch must fail closed with force_retry_locked");
+    assert.deepEqual(readdirSync(raceLedgerDir).filter((f) => f.endsWith(".lock")), [], "zero .lock files after success");
+
+    // Also verify zero .lock files remain if forceRetry runner throws!
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "race-lane", {
+          provider: "codex-cloud",
+          prompt: "Failing forceRetry",
+          ledgerDir: raceLedgerDir,
+          forceRetry: true,
+          runner: () => {
+            throw new Error("SIMULATED_RUNNER_CRASH");
+          },
+        }),
+      /SIMULATED_RUNNER_CRASH/,
+    );
+    assert.deepEqual(readdirSync(raceLedgerDir).filter((f) => f.endsWith(".lock")), [], "zero .lock files after error");
+
+    // 4. Branch-mode ingestCloudArtifact mirrors dirty targetDir and blocks tampered contracts, out-of-scope edits, and untracked symlinks!
+    runGit(repo, "checkout", "-b", "cloud/w4-clean-branch", frozen.freezeCommit);
+    writeFileSync(path.join(repo, "src", "core", "from-cloud.mjs"), "export const cloudVal = 777;\n", "utf8");
+    runGit(repo, "add", "src/core/from-cloud.mjs");
+    runGit(repo, "commit", "-m", "clean cloud branch commit");
+    runGit(repo, "checkout", "-");
+
+    const headBeforeIngest = runGit(vmWt, "rev-parse", "HEAD").stdout.trim();
+
+    // 4a. Pre-existing tampered frozen sharedContract in targetDir -> CONTRACT_TAMPERED, targetDir unmerged!
+    const origContract = readFileSync(path.join(vmWt, "src", "contracts.mjs"), "utf8");
+    writeFileSync(path.join(vmWt, "src", "contracts.mjs"), "export const V = 99999;\n", "utf8");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-clean-branch" }),
+      (err) => err?.code === "CONTRACT_TAMPERED",
+    );
+    assert.equal(runGit(vmWt, "rev-parse", "HEAD").stdout.trim(), headBeforeIngest);
+    assert.equal(existsSync(path.join(vmWt, "src", "core", "from-cloud.mjs")), false);
+    writeFileSync(path.join(vmWt, "src", "contracts.mjs"), origContract, "utf8");
+
+    // 4b. Pre-existing out-of-scope dirty tracked edit in targetDir -> SCOPE_VIOLATION, targetDir unmerged!
+    const origOther = readFileSync(path.join(vmWt, "src", "other.mjs"), "utf8");
+    writeFileSync(path.join(vmWt, "src", "other.mjs"), "export const other = 999;\n", "utf8");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-clean-branch" }),
+      (err) => err?.code === "SCOPE_VIOLATION" && /src\/other\.mjs/.test(err.message),
+    );
+    assert.equal(runGit(vmWt, "rev-parse", "HEAD").stdout.trim(), headBeforeIngest);
+    assert.equal(existsSync(path.join(vmWt, "src", "core", "from-cloud.mjs")), false);
+    writeFileSync(path.join(vmWt, "src", "other.mjs"), origOther, "utf8");
+
+    // 4c. Pre-existing untracked symlink in targetDir -> SYMLINK_FORBIDDEN, targetDir unmerged!
+    const symlinkTarget = path.join(vmWt, "src", "contracts.mjs");
+    const sneakLink = path.join(vmWt, "src", "core", "sneaky-link.mjs");
+    let symlinkCreated = false;
+    try {
+      symlinkSync(symlinkTarget, sneakLink, "file");
+      symlinkCreated = true;
+    } catch {
+      try {
+        // Fallback directory junction/symlink on restricted Windows environments
+        symlinkSync(path.join(vmWt, "src"), path.join(vmWt, "src", "core", "sneaky-dir-link"), "junction");
+        symlinkCreated = "dir";
+      } catch {}
+    }
+    if (symlinkCreated === true) {
+      assert.throws(
+        () => ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-clean-branch" }),
+        (err) => err?.code === "SYMLINK_FORBIDDEN",
+      );
+      assert.equal(runGit(vmWt, "rev-parse", "HEAD").stdout.trim(), headBeforeIngest);
+      assert.equal(existsSync(path.join(vmWt, "src", "core", "from-cloud.mjs")), false);
+      rmSync(sneakLink, { force: true });
+    } else if (symlinkCreated === "dir") {
+      rmSync(path.join(vmWt, "src", "core", "sneaky-dir-link"), { recursive: true, force: true });
+    }
+
+    // Also test tracked mode 120000 symlink staged in targetDir (works on ALL OSes without Windows symlink privileges!)
+    const hashRes = spawnSync("git", ["-C", vmWt, "hash-object", "-w", "--stdin"], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+      input: "../contracts.mjs",
+    });
+    const blobSha = String(hashRes.stdout || "").trim();
+    if (hashRes.status === 0 && blobSha) {
+      runGit(vmWt, "update-index", "--add", "--cacheinfo", "120000", blobSha, "src/core/staged-link.mjs");
+      assert.throws(
+        () => ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-clean-branch" }),
+        (err) => err?.code === "SYMLINK_FORBIDDEN",
+      );
+      assert.equal(runGit(vmWt, "rev-parse", "HEAD").stdout.trim(), headBeforeIngest);
+      runGit(vmWt, "rm", "--cached", "-f", "src/core/staged-link.mjs");
+    }
+
+    // 4d. Clean targetDir merges cloud/w4-clean-branch cleanly!
+    const cleanBranchOut = ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-clean-branch" });
+    assert.equal(cleanBranchOut.ok, true);
+    assert.match(readFileSync(path.join(vmWt, "src", "core", "from-cloud.mjs"), "utf8"), /777/);
   });
 });

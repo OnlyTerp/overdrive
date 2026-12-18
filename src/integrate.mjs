@@ -379,7 +379,7 @@ export async function integrateMission(
   {
     runGates = true,
     runHoldouts = true,
-    promoteToRepoRoot = true,
+    promoteToRepoRoot = undefined,
     laneIds = null,
     gateId = null,
     cleanupWorktrees: shouldCleanupLanes = false,
@@ -410,6 +410,14 @@ export async function integrateMission(
     const want = new Set(laneIds);
     selectedRawLanes = selectedRawLanes.filter((l) => want.has(l.id));
   }
+
+  const allMissionLaneIds = (m.lanes || []).map((l) => l.id);
+  const selectedLaneIdSet = new Set(selectedRawLanes.map((l) => l.id));
+  const isPartialLaneSubset =
+    allMissionLaneIds.length > 0 && !allMissionLaneIds.every((id) => selectedLaneIdSet.has(id));
+  const explicitPartialPromoteRequested = isPartialLaneSubset && promoteToRepoRoot === true;
+  const effectivePromoteToRepoRoot =
+    promoteToRepoRoot === undefined ? !isPartialLaneSubset : Boolean(promoteToRepoRoot);
 
   const preIntegrateHead = gitText(m.repoRoot, ["rev-parse", "HEAD"]).trim();
   const baseWtDir = path.join(worktreeRootBase(), repoFolderName(m.repoRoot));
@@ -452,12 +460,19 @@ export async function integrateMission(
     let failureError = null;
     let cleanupInfo = { removed: false, worktreePath: integrateWt, junctionsUnmounted: [], errors: [] };
     let createdWorktree = false;
-    const allMissionLaneIds = (m.lanes || []).map((l) => l.id);
     const allMissionGates = Array.isArray(m.gates) ? m.gates : [];
 
     try {
       if (effectiveLanes.length === 0) {
         throw new Error("NO_LANES: mission has no lanes to integrate.");
+      }
+
+      if (explicitPartialPromoteRequested) {
+        const selectedList = effectiveLanes.map((l) => l.id).join(", ");
+        const missingList = allMissionLaneIds.filter((id) => !selectedLaneIdSet.has(id)).join(", ");
+        throw new Error(
+          `PARTIAL_PROMOTION_BLOCKED: cannot promoteToRepoRoot for partial lane subset [${selectedList}] (missing [${missingList}]) because fast-forwarding repoRoot without advancing freezeCommit wedges later lane promotions; omit laneIds to promote all lanes or use promoteToRepoRoot: false for dry-run.`,
+        );
       }
 
       const unverified = effectiveLanes.filter((l) => l.status !== "verified");
@@ -518,8 +533,8 @@ export async function integrateMission(
         }
       }
 
-      // 3. Check repoRoot has no dirty tracked or untracked files overlapping lane changes if promoteToRepoRoot.
-      if (promoteToRepoRoot) {
+      // 3. Check repoRoot has no dirty tracked or untracked files overlapping lane changes if effectivePromoteToRepoRoot.
+      if (effectivePromoteToRepoRoot) {
         const repoDirty = parsePorcelainZ(gitText(m.repoRoot, ["status", "--porcelain", "-uall", "-z"]));
         const overlapping = repoDirty.filter((d) => {
           const hit = allTouchedByLanes.has(d.path) || (d.oldPath && allTouchedByLanes.has(d.oldPath));
@@ -752,7 +767,7 @@ export async function integrateMission(
             cmd: gate.cmd,
             verifiedCommit: integratedCommit,
             commitSha: integratedCommit,
-            dryRun: !promoteToRepoRoot,
+            dryRun: !effectivePromoteToRepoRoot,
             partial: isPartialLaneRun,
             ...(gateRatchet ? { ratchet: gateRatchet } : {}),
           };
@@ -865,9 +880,15 @@ export async function integrateMission(
         }
       }
 
-      // 11. Promote to repoRoot ONLY if 100% passed AND promoteToRepoRoot.
-      // Never trust stale SQLite gate records from older commits or pre-merge runs.
-      if (promoteToRepoRoot) {
+      // 11. Promote to repoRoot ONLY if 100% passed AND effectivePromoteToRepoRoot.
+      // Never trust stale SQLite gate records from older commits or pre-merge runs,
+      // and never fast-forward repoRoot for a partial lane subset.
+      if (effectivePromoteToRepoRoot) {
+        if (isPartialLaneSubset) {
+          throw new Error(
+            "PARTIAL_PROMOTION_BLOCKED: refusing to fast-forward repoRoot for a partial lane subset.",
+          );
+        }
         const currentMissionState = store.getMission(m.id);
         const gatesToVerify = currentMissionState?.gates || allMissionGates;
         const unverifiedRequiredGates = gatesToVerify.filter((g) => {
@@ -972,7 +993,7 @@ export async function integrateMission(
     const holdoutsVerified = runHoldouts || !hasConfiguredPrivateHoldouts;
     const canCompleteMission = Boolean(
       ok &&
-        promoteToRepoRoot &&
+        effectivePromoteToRepoRoot &&
         fastForwarded &&
         mergedAllMissionLanes &&
         allRequiredGatesVerifiedForCommit &&
@@ -988,7 +1009,7 @@ export async function integrateMission(
         fastForwarded,
         mergedLanes,
         partial: !mergedAllMissionLanes,
-        dryRun: !promoteToRepoRoot,
+        dryRun: !effectivePromoteToRepoRoot,
         seamMergeApplied,
         gatesPassed,
         ratchetOk: ratchetResult ? ratchetResult.ok : null,
@@ -1000,7 +1021,7 @@ export async function integrateMission(
         if (canCompleteMission) {
           laneWorktreesCleaned = cleanupWorktrees(store, m.id);
         } else {
-          laneWorktreesCleanupSkippedReason = !promoteToRepoRoot || !fastForwarded
+          laneWorktreesCleanupSkippedReason = !effectivePromoteToRepoRoot || !fastForwarded
             ? "dry_run_not_promoted"
             : !mergedAllMissionLanes
               ? "partial_lane_integration"
@@ -1029,7 +1050,7 @@ export async function integrateMission(
       fastForwarded,
       mergedLanes,
       partial: !mergedAllMissionLanes,
-      dryRun: !promoteToRepoRoot,
+      dryRun: !effectivePromoteToRepoRoot,
       missionCompleted: canCompleteMission,
       seamMergeApplied,
       gatesPassed,
