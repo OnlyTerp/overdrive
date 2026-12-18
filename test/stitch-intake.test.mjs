@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -310,8 +311,11 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     assert.ok(gatedByCand.get("fr-p0-pe64")?.reasons.includes("workspace_autonomy_create_suggestions"));
     assert.ok(gatedByCand.get("od-p1-protected")?.reasons.includes("touches_protected_files"));
 
-    // Emitted missionTopology passes Overdrive's own validateTopology fail-closed
+    // Single-repo auto-executable lanes (OnlyTerp/overdrive) populate both missionTopology and missionTopologies
     assert.equal(validateTopology(runA.missionTopology).ok, true);
+    assert.equal(runA.missionTopology.lanes.length, 2);
+    assert.deepEqual(Object.keys(runA.missionTopologies), ["OnlyTerp/overdrive"]);
+    assert.equal(validateTopology(runA.missionTopologies["OnlyTerp/overdrive"]).ok, true);
 
     // Direct determinism check on rankStitchCandidates
     const ranked = rankStitchCandidates([
@@ -533,6 +537,23 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     assert.equal(parsedCli.resumeState.resumable, true);
     assert.equal(parsedCli.resumeState.pendingWave, 0);
 
+    // 1b. `overdrive validate <outFile>` validates the active Wave 0 intake JSON directly
+    const valActiveCli = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "bin", "overdrive.mjs"), "validate", outFile],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, OVERDRIVE_IGNORE_USER_CONFIG: "1", OVERDRIVE_DISABLE_AIPC: "1" },
+        shell: false,
+        windowsHide: true,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(valActiveCli.status, 0, valActiveCli.stderr || valActiveCli.stdout);
+    const valActiveJson = JSON.parse(valActiveCli.stdout);
+    assert.equal(valActiveJson.ok, true);
+    assert.ok(valActiveJson.topologies["OnlyTerp/overdrive"]);
+
     // 2. Crash-resume preservation: mark Wave 0 lane completed in checkpoint and re-run intake
     const saved = JSON.parse(readFileSync(outFile, "utf8"));
     const firstLaneId = saved.waves[0].lanes[0].id;
@@ -553,8 +574,11 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     assert.equal(resumed.resumeState.restoredFromCheckpoint, true);
     assert.ok(resumed.resumeState.completedLaneIds.includes(firstLaneId));
     assert.equal(resumed.resumeState.pendingWave, resumed.waves.length);
+    assert.deepEqual(resumed.approvalManifest.autoExecutableLanes, []);
+    assert.deepEqual(resumed.missionTopology.lanes, []);
+    assert.deepEqual(resumed.missionTopologies, {});
 
-    // 3. `overdrive validate <outFile>` validates the emitted intake JSON directly
+    // 3. `overdrive validate <outFile>` validates the completed intake checkpoint JSON cleanly
     const valCli = spawnSync(
       process.execPath,
       [path.join(REPO_ROOT, "bin", "overdrive.mjs"), "validate", outFile],
@@ -584,5 +608,504 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     assert.equal(mcpOut.ok, true);
     assert.equal(mcpOut.intakeId, parsedCli.intakeId);
     assert.equal(mcpOut.missionTopology.validation.ok, true);
+  });
+
+  it("5d47b1a5: protects all 5 PROTECTED_HARNESS_PATHS, fails closed on unregistered/custom-verifyCmd/CREATE_SUGGESTIONS/pulse_promote candidates, scopes waves per repo, and projects pending waves on resume", async () => {
+    // 1. All 5 PROTECTED_HARNESS_PATHS + negative failure controls for unregistered workspace, custom verifyCmd, CREATE_SUGGESTIONS, and pulse_promote_candidate
+    const pulseWithPromote = structuredClone(SAMPLE_PULSE);
+    pulseWithPromote.workspaces[0].recommended_actions.promote_to_solution = [
+      {
+        insight_id: "pulse-bad-glob",
+        title: "Pulse candidate with invalid traversal glob",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["../escape.mjs", "src/safe-fallback.mjs"],
+      },
+      {
+        insight_id: "pulse-explicit-gate",
+        title: "Pulse candidate explicitly gated",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/explicit-gated.mjs"],
+        requiresHumanApproval: true,
+      },
+      {
+        insight_id: "pulse-custom-cmd",
+        title: "Pulse candidate with custom verifyCmd",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/custom-pulse.mjs"],
+        verifyCmd: "node -e \"console.log('CUSTOM')\"",
+      },
+      {
+        insight_id: "pulse-downgraded-autonomy",
+        title: "Pulse candidate marked CREATE_SUGGESTIONS",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/downgraded.mjs"],
+        autonomyLevel: "CREATE_SUGGESTIONS",
+      },
+    ];
+
+    const guardedBossFights = [
+      // Safe CREATE_ASSETS lane (positive control)
+      {
+        id: "safe-lane",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Safe worktree helper hardening",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/worktree.mjs"],
+      },
+      // All 3 previously omitted PROTECTED_HARNESS_PATHS MUST be gated!
+      {
+        id: "hit-contracts",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Touch ui/contracts.js",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["ui/contracts.js"],
+      },
+      {
+        id: "hit-partition",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Touch src/partition.mjs",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/partition.mjs"],
+      },
+      {
+        id: "hit-smoke",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Touch test/contract-smoke.test.mjs",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["test/contract-smoke.test.mjs"],
+      },
+      // Unregistered workspace trying to self-declare CREATE_ASSETS -> MUST fail closed!
+      {
+        id: "unreg-self-elevate",
+        workspace: "rogue-unknown-ws",
+        repo: "OnlyTerp/rogue-repo",
+        autonomyLevel: "CREATE_ASSETS",
+        title: "Self-declared CREATE_ASSETS on unregistered workspace",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/rogue.mjs"],
+      },
+      // Registered CREATE_ASSETS workspace with custom verifyCmd -> MUST be approval-gated!
+      {
+        id: "custom-verify-cmd",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Custom shell verifyCmd injection",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/custom-target.mjs"],
+        verifyCmd: "node -e \"console.log('INJECTED')\"",
+      },
+      // CREATE_SUGGESTIONS workspace lane -> MUST stay out of missionTopology and missionTopologies!
+      {
+        id: "suggestions-only",
+        workspace: "fast-re",
+        repo: "OnlyTerp/fast-re",
+        title: "Suggestions-only candidate",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["evals/safe.mjs"],
+      },
+    ];
+
+    const guardedOut = await runStitchIntake({
+      pulse: pulseWithPromote,
+      manifest: SAMPLE_MANIFEST,
+      bossFights: guardedBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      maxLanes: 24,
+    });
+
+    const autoCandIds = new Set(guardedOut.approvalManifest.autoExecutableLanes.map((l) => l.candidateId));
+    assert.equal(autoCandIds.has("safe-lane"), true);
+
+    const mustBeGated = [
+      ["hit-contracts", "touches_protected_files"],
+      ["hit-partition", "touches_protected_files"],
+      ["hit-smoke", "touches_protected_files"],
+      ["unreg-self-elevate", "unregistered_workspace"],
+      ["custom-verify-cmd", "custom_verify_cmd"],
+      ["suggestions-only", "workspace_autonomy_create_suggestions"],
+      ["pulse-bad-glob", "invalid_glob_sanitized"],
+      ["pulse-explicit-gate", "explicitly_approval_gated"],
+      ["pulse-custom-cmd", "custom_verify_cmd"],
+      ["pulse-downgraded-autonomy", "workspace_autonomy_create_suggestions"],
+    ];
+
+    const gatedByCand = new Map(
+      guardedOut.approvalManifest.approvalGatedActions
+        .filter((a) => a.candidateId)
+        .map((a) => [a.candidateId, a]),
+    );
+    const allTopologyLaneIds = new Set([
+      ...guardedOut.missionTopology.lanes.map((l) => l.id),
+      ...Object.values(guardedOut.missionTopologies).flatMap((t) => t.lanes.map((l) => l.id)),
+    ]);
+
+    for (const [cid, expectedReason] of mustBeGated) {
+      assert.equal(autoCandIds.has(cid), false, `"${cid}" must NEVER enter autoExecutableLanes`);
+      const gated = gatedByCand.get(cid);
+      assert.ok(gated, `"${cid}" must appear in approvalGatedActions`);
+      assert.ok(
+        gated.reasons.includes(expectedReason),
+        `"${cid}" expected reason "${expectedReason}", got ${JSON.stringify(gated.reasons)}`,
+      );
+      assert.equal(allTopologyLaneIds.has(gated.laneId), false, `"${cid}" must NEVER leak into missionTopology or missionTopologies`);
+    }
+
+    // Verify unregistered workspace was forced to CREATE_SUGGESTIONS
+    assert.equal(gatedByCand.get("unreg-self-elevate").autonomy, "CREATE_SUGGESTIONS");
+
+    // 2. Multi-repository parallel scheduling: identical path src/server.mjs in OnlyTerp/overdrive & OnlyTerp/adhd
+    const multiRepoOut = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "ov-server",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/overdrive",
+          title: "Harden overdrive server",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+        {
+          id: "adhd-server",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/adhd",
+          title: "Harden adhd server",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+    });
+    assert.equal(multiRepoOut.summary.overlapConflictsSerialized, 0, "distinct repos with identical path must NOT collide");
+    assert.equal(multiRepoOut.waves.length, 1);
+    assert.equal(multiRepoOut.waves[0].lanes.length, 2);
+    assert.deepEqual(Object.keys(multiRepoOut.missionTopologies).sort(), ["OnlyTerp/adhd", "OnlyTerp/overdrive"]);
+    assert.equal(multiRepoOut.missionTopologies["OnlyTerp/overdrive"].lanes.length, 1);
+    assert.equal(multiRepoOut.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
+    assert.equal(validateTopology(multiRepoOut.missionTopologies["OnlyTerp/overdrive"]).ok, true);
+    assert.equal(validateTopology(multiRepoOut.missionTopologies["OnlyTerp/adhd"]).ok, true);
+    assert.deepEqual(multiRepoOut.missionTopology.lanes, [], "multi-repo intake must NOT mix repos into top-level missionTopology.lanes");
+    assert.equal(multiRepoOut.missionTopology.multiRepo, true);
+    assert.ok(multiRepoOut.missionTopology.note);
+
+    // 3. Crash-resume wave advancement: completing Wave 0 advances pendingWave to 1 and promotes eligible Wave 1 lane
+    //    while keeping a protected lane in the SAME Wave 1 strictly approval-gated!
+    const resumeDir = makeTempDir("stitch-resume-w4");
+    const checkpointFile = path.join(resumeDir, "checkpoint.json");
+    const waveBossFights = [
+      {
+        id: "w0-a-routing",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 0 routing fix",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/routing.mjs"],
+      },
+      {
+        id: "w0-b-server",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 0 server fix",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/server.mjs"],
+      },
+      {
+        id: "w1-safe",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 1 follow-up routing fix",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["src/routing.mjs"],
+      },
+      {
+        id: "w1-gated-protected",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 1 lane touching protected partition",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["src/server.mjs", "src/partition.mjs"],
+      },
+    ];
+
+    const run0 = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: waveBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      outPath: checkpointFile,
+    });
+    assert.equal(run0.resumeState.pendingWave, 0);
+    assert.deepEqual(
+      run0.approvalManifest.autoExecutableLanes.map((l) => l.candidateId),
+      ["w0-a-routing", "w0-b-server"],
+    );
+    assert.equal(run0.waves[1].lanes.length, 2);
+
+    // Mark all Wave 0 lanes completed and resume
+    const cpData = JSON.parse(readFileSync(checkpointFile, "utf8"));
+    const w0LaneIds = run0.waves[0].lanes.map((l) => l.id);
+    cpData.resumeState.completedLaneIds = w0LaneIds;
+    writeFileSync(checkpointFile, JSON.stringify(cpData, null, 2), "utf8");
+
+    const run1 = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: waveBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: checkpointFile,
+    });
+    assert.equal(run1.resumeState.restoredFromCheckpoint, true);
+    assert.equal(run1.resumeState.pendingWave, 1);
+    const run1AutoCandIds = run1.approvalManifest.autoExecutableLanes.map((l) => l.candidateId);
+    assert.deepEqual(run1AutoCandIds, ["w1-safe"], "Wave 1 eligible lane must be promoted; Wave 0 excluded; protected Wave 1 stays gated");
+    for (const id of w0LaneIds) {
+      assert.equal(run1.missionTopologies["OnlyTerp/overdrive"].lanes.some((l) => l.id === id), false);
+    }
+    assert.equal(run1.missionTopologies["OnlyTerp/overdrive"].lanes.length, 1);
+    assert.equal(run1.missionTopology.lanes.length, 1);
+    assert.equal(run1.missionTopology.lanes[0].id, run1.approvalManifest.autoExecutableLanes[0].laneId);
+
+    // 4. `overdrive validate` validates multi-repo missionTopologies AND rejects tampered gated/CREATE_SUGGESTIONS lanes!
+    const multiRepoFile = path.join(resumeDir, "multi-repo.json");
+    writeFileSync(multiRepoFile, JSON.stringify(multiRepoOut, null, 2), "utf8");
+    const valMulti = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "bin", "overdrive.mjs"), "validate", multiRepoFile],
+      { cwd: REPO_ROOT, env: { ...process.env, OVERDRIVE_IGNORE_USER_CONFIG: "1" }, shell: false, windowsHide: true, encoding: "utf8" },
+    );
+    assert.equal(valMulti.status, 0, valMulti.stderr || valMulti.stdout);
+    const valMultiJson = JSON.parse(valMulti.stdout);
+    assert.equal(valMultiJson.ok, true);
+    assert.ok(valMultiJson.topologies["OnlyTerp/overdrive"]);
+    assert.ok(valMultiJson.topologies["OnlyTerp/adhd"]);
+
+    const tamperedBundle = structuredClone(multiRepoOut);
+    tamperedBundle.missionTopologies["OnlyTerp/overdrive"].lanes[0].requiresHumanApproval = true;
+    const tamperedFile1 = path.join(resumeDir, "tampered-approval.json");
+    writeFileSync(tamperedFile1, JSON.stringify(tamperedBundle, null, 2), "utf8");
+    const valBad1 = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "bin", "overdrive.mjs"), "validate", tamperedFile1],
+      { cwd: REPO_ROOT, env: { ...process.env, OVERDRIVE_IGNORE_USER_CONFIG: "1" }, shell: false, windowsHide: true, encoding: "utf8" },
+    );
+    assert.notEqual(valBad1.status, 0);
+    assert.match(valBad1.stderr, /APPROVAL_GATED_LANE/);
+
+    const tamperedBundle2 = structuredClone(multiRepoOut);
+    tamperedBundle2.missionTopologies["OnlyTerp/adhd"].lanes[0].autonomy = "CREATE_SUGGESTIONS";
+    const tamperedFile2 = path.join(resumeDir, "tampered-autonomy.json");
+    writeFileSync(tamperedFile2, JSON.stringify(tamperedBundle2, null, 2), "utf8");
+    const valBad2 = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "bin", "overdrive.mjs"), "validate", tamperedFile2],
+      { cwd: REPO_ROOT, env: { ...process.env, OVERDRIVE_IGNORE_USER_CONFIG: "1" }, shell: false, windowsHide: true, encoding: "utf8" },
+    );
+    assert.notEqual(valBad2.status, 0);
+    assert.match(valBad2.stderr, /AUTONOMY_FORBIDDEN/);
+
+    // 5. Retargeting a receipt to a different repository MUST change intakeId so stale checkpoint never skips work in the new repo!
+    const retargetDir = makeTempDir("stitch-retarget-w4");
+    const retargetCp = path.join(retargetDir, "cp.json");
+    const retargetRunA = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/overdrive",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      outPath: retargetCp,
+    });
+    const cpA = JSON.parse(readFileSync(retargetCp, "utf8"));
+    cpA.resumeState.completedLaneIds = [retargetRunA.waves[0].lanes[0].id];
+    writeFileSync(retargetCp, JSON.stringify(cpA, null, 2), "utf8");
+
+    const retargetRunB = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/adhd",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: retargetCp,
+    });
+    assert.notEqual(retargetRunB.intakeId, retargetRunA.intakeId, "retargeting repo must invalidate old checkpoint intakeId");
+    assert.equal(retargetRunB.resumeState.restoredFromCheckpoint, false);
+    assert.equal(retargetRunB.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
+
+    // 6. Legacy v1 checkpoint (hashed without repo) migrates completed lanes ONLY when saved repo matches!
+    const legacyDir = makeTempDir("stitch-legacy-v1");
+    const legacyCpFile = path.join(legacyDir, "legacy-v1.json");
+    const legacySeedHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          pulseCycle: SAMPLE_PULSE.cycle,
+          pulseEntryHash: SAMPLE_PULSE.entry_hash,
+          pulseTimestamp: SAMPLE_PULSE.timestamp,
+          rankedIds: [
+            {
+              globs: ["src/server.mjs"],
+              id: "retarget-1",
+              laneId: retargetRunA.waves[0].lanes[0].id,
+              ws: "adhd-overdrive",
+            },
+          ],
+          workspaces: [{ autonomy: "CREATE_ASSETS", slug: "adhd-overdrive" }],
+        }),
+        "utf8",
+      )
+      .digest("hex");
+    const legacyV1Data = structuredClone(retargetRunA);
+    legacyV1Data.resumeState.checkpointVersion = 1;
+    legacyV1Data.resumeState.intakeId = `stitch-intake-${legacySeedHash.slice(0, 12)}`;
+    legacyV1Data.resumeState.completedLaneIds = [retargetRunA.waves[0].lanes[0].id];
+    writeFileSync(legacyCpFile, JSON.stringify(legacyV1Data, null, 2), "utf8");
+
+    const migratedOk = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/overdrive",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: legacyCpFile,
+    });
+    assert.equal(migratedOk.resumeState.restoredFromCheckpoint, true);
+    assert.deepEqual(migratedOk.resumeState.completedLaneIds, [retargetRunA.waves[0].lanes[0].id]);
+    assert.equal(migratedOk.missionTopology.lanes.length, 0);
+
+    // Same legacy v1 checkpoint with retargeted repo MUST NOT mark the new repo lane complete!
+    const migratedMismatch = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/adhd",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: legacyCpFile,
+    });
+    assert.equal(migratedMismatch.resumeState.restoredFromCheckpoint, false);
+    assert.equal(migratedMismatch.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
+
+    // Mixed legacy v1 checkpoint (2 completed lanes, only 1 retargeted): keeps unchanged lane completed and re-queues ONLY retargeted lane!
+    const mixedCpFile = path.join(legacyDir, "legacy-v1-mixed.json");
+    const mixedRunBase = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        { id: "mix-a", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "Mix A", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/a.mjs"] },
+        { id: "mix-b", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "Mix B", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/b.mjs"] },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+    });
+    const mixLaneA = mixedRunBase.waves[0].lanes.find((l) => l.candidateId === "mix-a").id;
+    const mixLaneB = mixedRunBase.waves[0].lanes.find((l) => l.candidateId === "mix-b").id;
+    const mixedLegacyHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          pulseCycle: SAMPLE_PULSE.cycle,
+          pulseEntryHash: SAMPLE_PULSE.entry_hash,
+          pulseTimestamp: SAMPLE_PULSE.timestamp,
+          rankedIds: [
+            { globs: ["src/a.mjs"], id: "mix-a", laneId: mixLaneA, ws: "adhd-overdrive" },
+            { globs: ["src/b.mjs"], id: "mix-b", laneId: mixLaneB, ws: "adhd-overdrive" },
+          ],
+          workspaces: [{ autonomy: "CREATE_ASSETS", slug: "adhd-overdrive" }],
+        }),
+        "utf8",
+      )
+      .digest("hex");
+    const mixedLegacyData = structuredClone(mixedRunBase);
+    mixedLegacyData.resumeState.checkpointVersion = 1;
+    mixedLegacyData.resumeState.intakeId = `stitch-intake-${mixedLegacyHash.slice(0, 12)}`;
+    mixedLegacyData.resumeState.completedLaneIds = [mixLaneA, mixLaneB];
+    writeFileSync(mixedCpFile, JSON.stringify(mixedLegacyData, null, 2), "utf8");
+
+    const migratedMixed = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        { id: "mix-a", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "Mix A", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/a.mjs"] },
+        { id: "mix-b", workspace: "adhd-overdrive", repo: "OnlyTerp/adhd", title: "Mix B", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/b.mjs"] },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: mixedCpFile,
+    });
+    assert.equal(migratedMixed.resumeState.restoredFromCheckpoint, true);
+    assert.deepEqual(migratedMixed.resumeState.completedLaneIds, [mixLaneA]);
+    assert.deepEqual(Object.keys(migratedMixed.missionTopologies), ["OnlyTerp/adhd"]);
+    assert.deepEqual(migratedMixed.missionTopologies["OnlyTerp/adhd"].lanes.map((l) => l.id), [mixLaneB]);
   });
 });

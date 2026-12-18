@@ -5,8 +5,9 @@ import { adhdDataDir, readAdhdSessionDetail } from "./adhd-bridge.mjs";
 import { validateTopology } from "./partition.mjs";
 import {
   extractPrivateHoldoutFields,
+  makeExtractedHoldoutRef,
   privateHoldoutPath,
-  savePrivateHoldout,
+  replacePrivateHoldouts,
   stripPrivateRatchetFields,
 } from "./ratchet.mjs";
 import { SCHEMA_VERSION, validateRatchetSpec } from "./ui-contracts.mjs";
@@ -206,16 +207,18 @@ export function persistExtractedHoldouts(targetId, privateHoldouts, { privateDir
     throw new Error("persistExtractedHoldouts requires a non-empty targetId.");
   }
   if (!isPlainObject(privateHoldouts)) return { savedKeys: [], path: null };
+  const cleanMap = {};
   const savedKeys = [];
-  let outPath = null;
   for (const [key, spec] of Object.entries(privateHoldouts)) {
     if (!isPlainObject(spec)) continue;
-    outPath = savePrivateHoldout(targetId.trim(), key, spec, privateDir);
+    cleanMap[key] = spec;
     savedKeys.push(key);
   }
+  if (savedKeys.length === 0) return { savedKeys: [], path: null };
+  const outPath = replacePrivateHoldouts(targetId.trim(), cleanMap, privateDir);
   return {
     savedKeys,
-    path: outPath || (savedKeys.length ? privateHoldoutPath(targetId.trim(), privateDir) : null),
+    path: outPath || privateHoldoutPath(targetId.trim(), privateDir),
   };
 }
 
@@ -420,10 +423,11 @@ export function extractTopologyFromText(
   let privateHoldoutRef = null;
   let savedHoldoutPath = null;
   if (hasPrivateHoldouts && (missionId || privateHoldoutId || persistHoldouts)) {
-    const targetId =
-      (typeof missionId === "string" && missionId.trim()) ||
+    const rawTargetId =
       (typeof privateHoldoutId === "string" && privateHoldoutId.trim()) ||
-      `extract-${createHash("sha256").update(JSON.stringify(privateHoldouts)).digest("hex").slice(0, 12)}`;
+      (typeof missionId === "string" && missionId.trim() ? `mission-${missionId.trim()}` : "") ||
+      createHash("sha256").update(JSON.stringify(privateHoldouts)).digest("hex").slice(0, 12);
+    const targetId = makeExtractedHoldoutRef(rawTargetId);
     const saved = persistExtractedHoldouts(targetId, privateHoldouts, { privateDir });
     privateHoldoutRef = targetId;
     savedHoldoutPath = saved.path;
@@ -516,7 +520,7 @@ export function extractTopologyFromAdhdSession(
 
   const extractOpts = {
     missionId,
-    privateHoldoutId: missionId || `adhd-${detail.id}`,
+    privateHoldoutId: makeExtractedHoldoutRef(missionId ? `mission-${missionId}` : `adhd-${detail.id}`),
     persistHoldouts,
     privateDir,
   };

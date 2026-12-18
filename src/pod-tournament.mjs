@@ -758,7 +758,7 @@ export async function runPodTournament(
 
     const extracted = extractTopologyFromText(finalDoc, {
       source: finalSource,
-      privateHoldoutId: `tournament-${id}`,
+      privateHoldoutId: `pod-extract-tournament-${id}`,
       persistHoldouts: true,
     });
     if (!extracted.ok) {

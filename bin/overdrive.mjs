@@ -82,28 +82,146 @@ if (cmd === "mcp") {
     process.exit(2);
   }
   const spec = JSON.parse(readFileSync(file, "utf8"));
-  const topo = spec?.missionTopology && Array.isArray(spec.missionTopology.lanes) ? spec.missionTopology : spec;
-  const check = validateTopology(topo);
-  if (!check.ok) {
-    console.error(JSON.stringify({ ok: false, errors: check.errors, collisions: check.collisions }, null, 2));
-    process.exit(1);
-  }
-  const mode = flag("--mode") || topo.routingMode || "playbook-auto";
-  const routed = resolveMissionRouting({ routingMode: mode, activeHarness: flag("--harness") || "antigravity" }, check.normalized.lanes);
-  console.log(
-    JSON.stringify(
-      {
+  const checkGovernanceLanes = (lanes, expectedRepo = null, scopeLabel = "topology") => {
+    const errors = [];
+    const seenRepos = new Set();
+    for (const lane of Array.isArray(lanes) ? lanes : []) {
+      const id = String(lane?.id || "unknown");
+      if (lane?.requiresHumanApproval === true) {
+        errors.push(`APPROVAL_GATED_LANE: ${scopeLabel} lane "${id}" has requiresHumanApproval: true and cannot be auto-executed.`);
+      }
+      if (String(lane?.autonomy || "").trim().toUpperCase() === "CREATE_SUGGESTIONS") {
+        errors.push(`AUTONOMY_FORBIDDEN: ${scopeLabel} lane "${id}" has autonomy "CREATE_SUGGESTIONS" and cannot be auto-executed.`);
+      }
+      if (lane?.repo) {
+        const repoNorm = String(lane.repo).trim().toLowerCase();
+        if (repoNorm) {
+          seenRepos.add(repoNorm);
+          if (expectedRepo && repoNorm !== String(expectedRepo).trim().toLowerCase()) {
+            errors.push(`REPO_MISMATCH: ${scopeLabel} lane "${id}" targets repo "${lane.repo}" instead of "${expectedRepo}".`);
+          }
+        }
+      }
+    }
+    if (!expectedRepo && seenRepos.size > 1) {
+      errors.push(`MULTI_REPO_MIXED: ${scopeLabel} mixes lanes from multiple repositories (${[...seenRepos].join(", ")}).`);
+    }
+    return errors;
+  };
+
+  const hasMissionTopologies =
+    spec && typeof spec === "object" && spec.missionTopologies && typeof spec.missionTopologies === "object" && !Array.isArray(spec.missionTopologies);
+  if (hasMissionTopologies) {
+    const govErrors = [];
+    const repoEntries = Object.entries(spec.missionTopologies);
+    const topLanes = Array.isArray(spec.missionTopology?.lanes) ? spec.missionTopology.lanes : [];
+    if (topLanes.length > 0) {
+      govErrors.push(...checkGovernanceLanes(topLanes, spec.missionTopology?.repo || null, "missionTopology"));
+      const topCheck = validateTopology(spec.missionTopology);
+      if (!topCheck.ok) {
+        govErrors.push(...topCheck.errors, ...topCheck.collisions.map((c) => c.message));
+      }
+    }
+    const validatedTopologies = {};
+    for (const [repoName, repoTopo] of repoEntries) {
+      const scope = `missionTopologies[${repoName}]`;
+      govErrors.push(...checkGovernanceLanes(repoTopo?.lanes, repoName, scope));
+      const check = validateTopology(repoTopo);
+      if (!check.ok) {
+        console.error(
+          JSON.stringify(
+            {
+              ok: false,
+              repo: repoName,
+              errors: [...govErrors, ...check.errors],
+              collisions: check.collisions,
+            },
+            null,
+            2,
+          ),
+        );
+        process.exit(1);
+      }
+      const mode = flag("--mode") || repoTopo.routingMode || "playbook-auto";
+      const routed = resolveMissionRouting(
+        { routingMode: mode, activeHarness: flag("--harness") || repoTopo.activeHarness || "antigravity" },
+        check.normalized.lanes,
+      );
+      validatedTopologies[repoName] = {
         ok: true,
+        repo: repoName,
         mode: routed.mode,
         freeTierPolicy: routed.freeTierPolicy,
         routingWarnings: routed.routingWarnings,
         degradedAccounts: routed.degradedAccounts,
         lanes: routed.lanes,
-      },
-      null,
-      2,
-    ),
-  );
+      };
+    }
+    if (govErrors.length > 0) {
+      console.error(JSON.stringify({ ok: false, errors: govErrors, collisions: [] }, null, 2));
+      process.exit(1);
+    }
+    const onlyRepo = repoEntries.length === 1 ? repoEntries[0][0] : null;
+    const onlyRouted = onlyRepo ? validatedTopologies[onlyRepo] : null;
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          intakeId: spec.intakeId || null,
+          pendingWave: spec.resumeState?.pendingWave ?? null,
+          topologies: validatedTopologies,
+          ...(onlyRouted
+            ? {
+                mode: onlyRouted.mode,
+                freeTierPolicy: onlyRouted.freeTierPolicy,
+                routingWarnings: onlyRouted.routingWarnings,
+                degradedAccounts: onlyRouted.degradedAccounts,
+                lanes: onlyRouted.lanes,
+              }
+            : {
+                lanes: [],
+                note: spec.missionTopology?.note || (repoEntries.length === 0 ? "No pending auto-executable lanes." : undefined),
+              }),
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    const topo = spec?.missionTopology && Array.isArray(spec.missionTopology.lanes) ? spec.missionTopology : spec;
+    const govErrors = checkGovernanceLanes(topo?.lanes, topo?.repo || null, "topology");
+    const check = validateTopology(topo);
+    if (govErrors.length > 0 || !check.ok) {
+      console.error(
+        JSON.stringify(
+          {
+            ok: false,
+            errors: [...govErrors, ...(check.errors || [])],
+            collisions: check.collisions || [],
+          },
+          null,
+          2,
+        ),
+      );
+      process.exit(1);
+    }
+    const mode = flag("--mode") || topo.routingMode || "playbook-auto";
+    const routed = resolveMissionRouting({ routingMode: mode, activeHarness: flag("--harness") || "antigravity" }, check.normalized.lanes);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          mode: routed.mode,
+          freeTierPolicy: routed.freeTierPolicy,
+          routingWarnings: routed.routingWarnings,
+          degradedAccounts: routed.degradedAccounts,
+          lanes: routed.lanes,
+        },
+        null,
+        2,
+      ),
+    );
+  }
 } else if (cmd === "status") {
   const store = new OverdriveStore(dataDir);
   try {
@@ -158,7 +276,7 @@ if (cmd === "mcp") {
       cleanupWorktrees: has("--cleanup"),
       runGates: !has("--no-gates"),
       runHoldouts: !has("--no-holdouts"),
-      promoteToRepoRoot: !has("--no-promote"),
+      ...(has("--no-promote") ? { promoteToRepoRoot: false } : has("--promote") ? { promoteToRepoRoot: true } : {}),
     });
     console.log(JSON.stringify(out, null, 2));
     if (out?.ok === false) process.exit(1);

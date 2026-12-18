@@ -325,6 +325,16 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
       }
 
       if (url.pathname === "/api/missions") {
+        if (
+          (Object.hasOwn(body, "privateDir") && body.privateDir !== undefined) ||
+          (body.topology && typeof body.topology === "object" && Object.hasOwn(body.topology, "privateDir") && body.topology.privateDir !== undefined)
+        ) {
+          return send(400, {
+            ok: false,
+            error: "PRIVATE_DIR_FORBIDDEN: privateDir cannot be supplied over HTTP.",
+            errors: ["PRIVATE_DIR_FORBIDDEN: privateDir cannot be supplied over HTTP."],
+          });
+        }
         const routingMode = body.routingMode || "single-harness";
         if (!ROUTING_MODES.includes(routingMode)) {
           return send(400, { ok: false, error: `Invalid routingMode "${routingMode}".` });
@@ -532,7 +542,25 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         return send(200, { ok: true, errors: [], collisions: [], normalized: check.normalized, routing });
       }
       if (action === "plan") {
-        const out = store.planMission(missionId, { ...body, fleet: fleetOverride });
+        if (Object.hasOwn(body, "privateDir") && body.privateDir !== undefined) {
+          return send(400, {
+            ok: false,
+            error: "PRIVATE_DIR_FORBIDDEN: privateDir cannot be supplied over HTTP.",
+            errors: ["PRIVATE_DIR_FORBIDDEN: privateDir cannot be supplied over HTTP."],
+          });
+        }
+        const out = store.planMission(missionId, {
+          ...(body.sharedContracts !== undefined ? { sharedContracts: body.sharedContracts } : {}),
+          ...(body.lanes !== undefined ? { lanes: body.lanes } : {}),
+          ...(body.gates !== undefined ? { gates: body.gates } : {}),
+          ...(body.routingMode !== undefined ? { routingMode: body.routingMode } : {}),
+          ...(body.activeHarness !== undefined ? { activeHarness: body.activeHarness } : {}),
+          ...(body.privateHoldoutRef !== undefined ? { privateHoldoutRef: body.privateHoldoutRef } : {}),
+          ...(body.preservePrivateHoldouts !== undefined
+            ? { preservePrivateHoldouts: parseStrictBool(body.preservePrivateHoldouts, false) }
+            : {}),
+          fleet: fleetOverride,
+        });
         return send(out.ok ? 200 : 400, out);
       }
       if (action === "freeze") {
@@ -586,7 +614,9 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
           cleanupWorktrees: parseStrictBool(body.cleanupWorktrees, false),
           runGates: parseStrictBool(body.runGates, true),
           runHoldouts: parseStrictBool(body.runHoldouts, true),
-          promoteToRepoRoot: parseStrictBool(body.promoteToRepoRoot, true),
+          ...(body.promoteToRepoRoot !== undefined && body.promoteToRepoRoot !== null
+            ? { promoteToRepoRoot: parseStrictBool(body.promoteToRepoRoot, false) }
+            : {}),
           ...(Array.isArray(body.ignoreUntrackedGlobs) ? { ignoreUntrackedGlobs: body.ignoreUntrackedGlobs } : {}),
           ...(Number.isFinite(body.timeoutMs) ? { timeoutMs: body.timeoutMs } : {}),
         });

@@ -301,7 +301,7 @@ describe("git worktree freeze, scope audit, negative controls & escalation", () 
     assert.equal(badContract.result.ok, false);
     assert.match(badContract.result.violation, /CONTRACT_TAMPERED/);
 
-    // Clean UI lane + gate pass -> completed + worktree cleanup
+    // Clean UI lane + diagnostic unintegrated gate pass -> keeps mission open & preserves worktrees until integrateMission
     writeFileSync(path.join(uiWt, "src", "contracts.mjs"), "export const API_VERSION = 1;\n", "utf8");
     writeFileSync(path.join(uiWt, "src", "ui", "view.mjs"), "export const render = () => 'overdrive';\n", "utf8");
     const okUi = auditAndVerifyLane(store, m.id, "ui", { runCmd: true });
@@ -309,9 +309,13 @@ describe("git worktree freeze, scope audit, negative controls & escalation", () 
 
     const gateOut = runMissionGate(store, m.id, "g-final", { cleanupAfterPass: true });
     assert.equal(gateOut.result.ok, true);
-    assert.equal(gateOut.mission.state, "completed");
-    assert.equal(existsSync(coreWt), false);
+    assert.equal(gateOut.result.unintegrated, true);
+    assert.equal(gateOut.cleanupSkippedReason, "unintegrated_gate_only");
+    assert.notEqual(gateOut.mission.state, "completed", "unintegrated runMissionGate must never mark mission completed");
+    assert.equal(existsSync(coreWt), true, "unintegrated runMissionGate must preserve lane worktrees");
+    assert.equal(existsSync(uiWt), true);
     cleanupWorktrees(store, m.id);
+    assert.equal(existsSync(coreWt), false);
   });
 });
 
