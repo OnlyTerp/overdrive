@@ -1303,7 +1303,13 @@ export async function runStitchIntake({
     pulseTimestamp: pulseObj.timestamp ?? null,
     pulseEntryHash: pulseObj.entry_hash ?? null,
     workspaces: activeWorkspaces.map((w) => ({ slug: w.slug, autonomy: w.autonomy })),
-    rankedIds: preparedCandidates.map((c) => ({ id: c.candidateId, ws: c.workspaceSlug, laneId: c.laneId, globs: c.ownedGlobs })),
+    rankedIds: preparedCandidates.map((c) => ({
+      id: c.candidateId,
+      ws: c.workspaceSlug,
+      repo: String(c.repo || "").trim().toLowerCase(),
+      laneId: c.laneId,
+      globs: c.ownedGlobs,
+    })),
   };
   const deterministicSeedHash = createHash("sha256").update(canonicalStringify(deterministicSeed), "utf8").digest("hex");
   const intakeId = `stitch-intake-${deterministicSeedHash.slice(0, 12)}`;

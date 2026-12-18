@@ -930,5 +930,54 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     );
     assert.notEqual(valBad2.status, 0);
     assert.match(valBad2.stderr, /AUTONOMY_FORBIDDEN/);
+
+    // 5. Retargeting a receipt to a different repository MUST change intakeId so stale checkpoint never skips work in the new repo!
+    const retargetDir = makeTempDir("stitch-retarget-w4");
+    const retargetCp = path.join(retargetDir, "cp.json");
+    const retargetRunA = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/overdrive",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      outPath: retargetCp,
+    });
+    const cpA = JSON.parse(readFileSync(retargetCp, "utf8"));
+    cpA.resumeState.completedLaneIds = [retargetRunA.waves[0].lanes[0].id];
+    writeFileSync(retargetCp, JSON.stringify(cpA, null, 2), "utf8");
+
+    const retargetRunB = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/adhd",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: retargetCp,
+    });
+    assert.notEqual(retargetRunB.intakeId, retargetRunA.intakeId, "retargeting repo must invalidate old checkpoint intakeId");
+    assert.equal(retargetRunB.resumeState.restoredFromCheckpoint, false);
+    assert.equal(retargetRunB.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
   });
 });

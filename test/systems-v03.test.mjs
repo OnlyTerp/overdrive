@@ -1857,7 +1857,7 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     const injectedDir = path.join(repo, "leaked-holdouts");
     const httpPlanInject = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(mB.id)}/plan`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
       body: JSON.stringify({
         sharedContracts: [{ path: "src/contracts.mjs" }],
         lanes: [
@@ -1879,7 +1879,7 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     // Also block privateDir on POST /api/missions and MCP overdrive_plan
     const httpCreateInject = await fetch(`${srv.origin}/api/missions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
       body: JSON.stringify({
         title: "Injected Create",
         goal: "Reject privateDir",
@@ -2039,5 +2039,95 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     assert.equal(planB3.ok, true);
     assert.equal(existsSync(privateHoldoutPath(mB.id, privDir)), false, "re-plan without holdouts must delete stale holdouts file");
     assert.equal(clearPrivateHoldouts(mB.id, privDir), false);
+
+    // 6. Studio plan edit preservation (`preservePrivateHoldouts: true`): preserves mission + surviving lane/gate holdouts, prunes removed lanes!
+    const mStudio = store.createMission({ title: "Studio Preserve", goal: "Keep private checks across UI edits", repoRoot: repo });
+    const studioInit = store.planMission(mStudio.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        { id: "core", title: "Core v1", ownedGlobs: ["src/core/**"], verifyCmd: "node -v", ratchet: { holdoutCmd: "node -e \"process.exit(1)\"" } },
+        { id: "ui", title: "UI v1", ownedGlobs: ["src/ui/**"], verifyCmd: "node -v", ratchet: { holdoutCmd: "node -e \"process.exit(0)\"" } },
+      ],
+      gates: [{ id: "g1", title: "Gate 1", cmd: "node -v", required: true, ratchet: { holdoutCmd: "node -e \"process.exit(1)\"" } }],
+      privateDir: privDir,
+    });
+    assert.equal(studioInit.ok, true);
+    const studioEditRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(mStudio.id)}/plan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
+      body: JSON.stringify({
+        sharedContracts: [{ path: "src/contracts.mjs" }],
+        lanes: [
+          { id: "core", title: "Core Renamed in Studio", ownedGlobs: ["src/core/**"], verifyCmd: "node -v", ratchet: { holdoutConfigured: true } },
+        ],
+        gates: [{ id: "g1", title: "Gate 1", cmd: "node -v", required: true, ratchet: { holdoutConfigured: true } }],
+        preservePrivateHoldouts: true,
+      }),
+    });
+    assert.equal(studioEditRes.status, 200);
+    const preservedHoldouts = loadPrivateHoldout(mStudio.id, null, privDir);
+    assert.deepEqual(Object.keys(preservedHoldouts).sort(), ["gate:g1", "lane:core"]);
+    assert.equal(preservedHoldouts["lane:ui"], undefined, "removed lane holdout must be pruned");
+
+    // 7. Holdout-only extracted lane end-to-end: planMission rejects unbacked holdoutConfigured,
+    //    accepts backed extraction, passes Stage 4 auditAndVerifyLane, and enforces private holdout in Stage 6 integrateMission!
+    const mHo = store.createMission({ title: "Holdout-Only E2E", goal: "Deferred Stage 6 holdout-only lane", repoRoot: repo });
+    const unbackedHo = store.planMission(mHo.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v", ratchet: { holdoutConfigured: true } }],
+      privateDir: privDir,
+    });
+    assert.equal(unbackedHo.ok, false);
+    assert.ok(unbackedHo.errors.some((e) => /MISSING_PRIVATE_HOLDOUT/.test(e)));
+
+    const hoExtracted = extractTopologyFromText(
+      JSON.stringify({
+        sharedContracts: [{ path: "src/contracts.mjs" }],
+        lanes: [
+          {
+            id: "core",
+            ownedGlobs: ["src/core/**"],
+            verifyCmd: "node -e \"console.log('CORE_OK')\"",
+            offload: "local",
+            ratchet: { holdoutCmd: "node -e \"process.exit(1)\"" },
+          },
+        ],
+        ownedRegions: [],
+        gates: [{ id: "g-opt", title: "Optional check", cmd: "node -e \"process.exit(1)\"", offload: "local", required: false }],
+        ratchet: null,
+      }),
+      { persistHoldouts: true, privateDir: privDir },
+    );
+    assert.equal(hoExtracted.ok, true);
+    const hoPlan = store.planMission(mHo.id, { ...hoExtracted.planPayload, privateDir: privDir });
+    assert.equal(hoPlan.ok, true, (hoPlan.errors || []).join("; "));
+    store.freezeContracts(mHo.id);
+    const { mission: hoSwarm } = provisionWorktrees(store, mHo.id);
+    const hoWt = hoSwarm.lanes[0].worktreePath;
+    writeFileSync(path.join(hoWt, "src", "core", "calc.mjs"), "export const score = () => 77;\n", "utf8");
+    runGit(hoWt, "add", "src/core/calc.mjs");
+    runGit(hoWt, "commit", "-m", "holdout-only lane edit");
+
+    // Stage 4 auditAndVerifyLane MUST succeed when verifyCmd exits 0 (deferring private holdout to Stage 6)
+    const hoVerify = auditAndVerifyLane(store, mHo.id, "core");
+    assert.equal(hoVerify.result.ok, true, hoVerify.result.violation);
+    assert.equal(hoVerify.result.ratchet.holdoutConfigured, true);
+    assert.equal(hoVerify.result.ratchet.holdoutPassed, null);
+
+    // Stage 6 integrateMission MUST run the private holdout and fail closed when it exits 1
+    const hoIntFail = await integrateMission(store, mHo.id);
+    assert.equal(hoIntFail.ok, false);
+    assert.match(hoIntFail.error, /HOLDOUT_FAILED/);
+
+    // Switch private holdout to pass -> Stage 6 succeeds & marks mission completed
+    replacePrivateHoldouts(mHo.id, { "lane:core": { holdoutCmd: "node -e \"process.exit(0)\"" } }, privDir);
+    const hoIntOk = await integrateMission(store, mHo.id, { cleanupWorktrees: true });
+    assert.equal(hoIntOk.ok, true, hoIntOk.error);
+    assert.equal(store.getMission(mHo.id).state, "completed");
+
+    // Running failing optional gate on an already-completed mission MUST NOT reopen it to "verifying"!
+    const optAfterComplete = runMissionGate(store, mHo.id, "g-opt");
+    assert.equal(optAfterComplete.result.ok, false);
+    assert.equal(store.getMission(mHo.id).state, "completed", "completed mission must never be reopened by diagnostic gate failure");
   });
 });

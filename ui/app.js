@@ -253,8 +253,16 @@ function createFallbackComposer({ container, store, onCreated, onClose }) {
             ownedGlobs: l.ownedGlobs,
             verifyCmd: l.verifyCmd,
             offload: l.offload,
+            ...(l.ratchet ? { ratchet: l.ratchet } : {}),
           })),
-          gates: (mission.gates || []).map((g) => ({ id: g.id, title: g.title, cmd: g.cmd, offload: g.offload, required: g.required })),
+          gates: (mission.gates || []).map((g) => ({
+            id: g.id,
+            title: g.title,
+            cmd: g.cmd,
+            offload: g.offload,
+            required: g.required,
+            ...(g.ratchet ? { ratchet: g.ratchet } : {}),
+          })),
         }
       : {
           sharedContracts: [{ path: "src/contracts.mjs", description: "Shared interface" }],
@@ -374,6 +382,9 @@ function createFallbackComposer({ container, store, onCreated, onClose }) {
                     try {
                       const payload = JSON.parse(topoArea.value);
                       payload.routingMode = modeSel.value || mission.routingMode;
+                      if (payload.preservePrivateHoldouts === undefined && payload.privateHoldoutRef === undefined) {
+                        payload.preservePrivateHoldouts = true;
+                      }
                       const res = await store.api.planMission(mission.id, payload);
                       onCreated?.(res);
                     } catch (e) {

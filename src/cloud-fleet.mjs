@@ -9,6 +9,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -16,6 +17,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isPidAlive } from "./compute.mjs";
 import { parseNameStatusZ } from "./diff.mjs";
 import { fileMatchesAnyGlob, normalizeRelPattern } from "./partition.mjs";
 import {
@@ -351,16 +353,39 @@ export function claimSingleAttemptKey(
     }
   } else {
     const lockPath = `${recordPath}.lock`;
-    try {
-      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, key, at: now }), {
+    const lockPayload = JSON.stringify({ pid: process.pid, key, at: now });
+    const tryAcquireLock = () => {
+      writeFileSync(lockPath, lockPayload, {
         encoding: "utf8",
         flag: "wx",
       });
+    };
+    try {
+      tryAcquireLock();
     } catch (err) {
       if (err?.code === "EEXIST") {
-        throw makeAlreadyAttemptedError(key, recordPath, { key, status: "force_retry_locked" });
+        let reclaimed = false;
+        try {
+          const existingLock = JSON.parse(readFileSync(lockPath, "utf8"));
+          const ownerPid = Number(existingLock?.pid);
+          if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid)) {
+            const stalePath = `${lockPath}.stale-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+            try {
+              renameSync(lockPath, stalePath);
+              try {
+                unlinkSync(stalePath);
+              } catch {}
+              tryAcquireLock();
+              reclaimed = true;
+            } catch {}
+          }
+        } catch {}
+        if (!reclaimed) {
+          throw makeAlreadyAttemptedError(key, recordPath, { key, status: "force_retry_locked" });
+        }
+      } else {
+        throw err;
       }
-      throw err;
     }
     let lockHeld = true;
     release = () => {
@@ -1372,6 +1397,48 @@ function auditStagedIngestTree({
   return { touchedFiles, allTouchedPaths };
 }
 
+function assertNoSymlinkPathInStaging(stagingDir, relPath) {
+  const realRoot = realpathSync(stagingDir);
+  const segs = normalizeRelSafe(relPath).split("/").filter(Boolean);
+  let cur = stagingDir;
+  for (const seg of segs) {
+    cur = path.join(cur, seg);
+    let lst = null;
+    try {
+      lst = lstatSync(cur);
+    } catch {
+      break;
+    }
+    if (lst.isSymbolicLink()) {
+      const err = new Error(
+        `SYMLINK_FORBIDDEN: staging path "${relPath}" traverses symlink component "${seg}"`,
+      );
+      err.code = "SYMLINK_FORBIDDEN";
+      err.paths = [relPath];
+      throw err;
+    }
+  }
+  const dstDir = path.dirname(path.join(stagingDir, relPath));
+  let checkDir = dstDir;
+  while (checkDir && !existsSync(checkDir)) {
+    const parent = path.dirname(checkDir);
+    if (parent === checkDir) break;
+    checkDir = parent;
+  }
+  if (checkDir && existsSync(checkDir)) {
+    const realParent = realpathSync(checkDir);
+    const relToRoot = path.relative(realRoot, realParent);
+    if (relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
+      const err = new Error(
+        `SYMLINK_FORBIDDEN: staging target "${relPath}" resolves outside staging root`,
+      );
+      err.code = "SYMLINK_FORBIDDEN";
+      err.paths = [relPath];
+      throw err;
+    }
+  }
+}
+
 function mirrorTargetWorktreeIntoStaging({
   targetDir,
   stagingDir,
@@ -1382,8 +1449,8 @@ function mirrorTargetWorktreeIntoStaging({
   exec,
   gitOpts,
 }) {
-  // Inspect staged index diffs first so staged-only mode 120000 symlinks or frozen contract mutations
-  // in targetDir can never evade diff-against-worktree checks (even when core.symlinks=false).
+  // Inspect staged index diffs first so staged-only mode 120000 symlinks, frozen contract mutations,
+  // or out-of-scope staged edits in targetDir can never evade diff-against-worktree checks.
   const cachedRawRes = exec(
     "git",
     ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--cached", "--raw", "-z", "HEAD"],
@@ -1402,17 +1469,32 @@ function mirrorTargetWorktreeIntoStaging({
   if (cachedRawEntries.length > 0) {
     const stagedPaths = cachedRawEntries.flatMap((e) => (e.oldPath ? [e.path, e.oldPath] : [e.path]));
     assertNoSharedContractMutation(stagedPaths, contracts, sourceDesc);
+    if (mode === "patch") {
+      const ownedGlobs = Array.isArray(lane?.ownedGlobs) ? lane.ownedGlobs : [];
+      const ownedRegionPaths = new Set((Array.isArray(lane?.ownedRegions) ? lane.ownedRegions : []).map((r) => normalizeRelSafe(r.path)));
+      const oosStaged = stagedPaths.filter((p) => !fileMatchesAnyGlob(p, ownedGlobs) && !ownedRegionPaths.has(p));
+      if (oosStaged.length > 0) {
+        const err = new Error(
+          `SCOPE_VIOLATION: lane "${lane?.id || "unknown"}" has staged out-of-scope path(s): ${oosStaged.join(", ")}`,
+        );
+        err.code = "SCOPE_VIOLATION";
+        err.outOfScopeFiles = oosStaged;
+        throw err;
+      }
+    }
   }
 
-  // Mirror any existing dirty tracked diffs from targetDir into stagingDir so
-  // both patch-mode and branch-mode ingests audit the real post-ingest working tree.
+  // Mirror any existing dirty tracked diffs from targetDir into stagingDir.
+  // In patch mode, mirror the target working copy cleanly with `apply --index` so partially staged
+  // files do not desync staging index vs worktree before applying the incoming patch (while the staged
+  // index itself was audited independently above). In branch mode, mirror both staged and working diffs.
   const cachedDiffRes =
-    cachedRawEntries.length > 0
+    mode === "branch" && cachedRawEntries.length > 0
       ? exec("git", ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--cached", "--binary", "HEAD"], gitOpts)
       : null;
   const cachedDiffText = cachedDiffRes && (cachedDiffRes?.status ?? 1) === 0 ? String(cachedDiffRes.stdout || "") : "";
 
-  if (cachedDiffText.length > 0) {
+  if (mode === "branch" && cachedDiffText.length > 0) {
     const replayCachedRes = exec(
       "git",
       ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--cached", "--whitespace=nowarn", "-"],
@@ -1432,7 +1514,7 @@ function mirrorTargetWorktreeIntoStaging({
   );
   if ((priorDiffRes?.status ?? 0) === 0 && String(priorDiffRes?.stdout || "").length > 0) {
     const applyArgs =
-      cachedDiffText.length > 0
+      mode === "branch" && cachedDiffText.length > 0
         ? ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"]
         : ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--index", "--whitespace=nowarn", "-"];
     const replayPriorRes = exec("git", applyArgs, { ...gitOpts, input: String(priorDiffRes.stdout) });
@@ -1486,6 +1568,8 @@ function mirrorTargetWorktreeIntoStaging({
         throw err;
       }
       if (lst.isFile()) {
+        // Guard against symlinked parent directories introduced in stagingDir before creating/writing files.
+        assertNoSymlinkPathInStaging(stagingDir, rel);
         const dstAbs = path.join(stagingDir, rel);
         if (mode === "branch" && existsSync(dstAbs)) {
           assertNoSharedContractMutation([rel], contracts, sourceDesc);
@@ -1496,6 +1580,7 @@ function mirrorTargetWorktreeIntoStaging({
           throw err;
         }
         mkdirSync(path.dirname(dstAbs), { recursive: true });
+        assertNoSymlinkPathInStaging(stagingDir, rel);
         writeFileSync(dstAbs, readFileSync(srcAbs));
       }
     }
@@ -1746,6 +1831,27 @@ export function ingestCloudArtifact(
       );
       err.code = "MERGE_CONFLICT";
       throw err;
+    }
+
+    // Reject any mode 120000 symlink introduced by the untrusted cloud branch BEFORE mirroring
+    // targetDir untracked files into stagingDir, so a symlinked parent dir can never redirect writes outside staging.
+    const branchRawPreCheck = exec(
+      "git",
+      ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--raw", "-z", baseCommit || laneHead, "HEAD"],
+      gitOpts,
+    );
+    if ((branchRawPreCheck?.status ?? 1) === 0) {
+      const branchSymlinks = parseRawDiffZ(branchRawPreCheck.stdout)
+        .filter((e) => e.newMode === "120000")
+        .map((e) => e.path);
+      if (branchSymlinks.length > 0) {
+        const err = new Error(
+          `SYMLINK_FORBIDDEN: cloud branch "${cleanRef}" creates or modifies mode 120000 symlink(s): ${branchSymlinks.join(", ")}`,
+        );
+        err.code = "SYMLINK_FORBIDDEN";
+        err.paths = branchSymlinks;
+        throw err;
+      }
     }
 
     // Mirror dirty tracked diffs & active untracked files from targetDir into post-merge stagingDir

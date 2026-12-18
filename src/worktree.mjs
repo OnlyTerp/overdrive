@@ -849,6 +849,7 @@ export function auditAndVerifyLane(
       stdout: execRes.stdout,
       exitCode: execRes.exitCode,
       expectedNonce,
+      deferHoldoutEvaluation: true,
     });
     if (!ratchetResult.ok) {
       ok = false;
@@ -995,6 +996,7 @@ export function runMissionGate(
       stdout: execRes.stdout,
       exitCode: execRes.exitCode,
       expectedNonce,
+      deferHoldoutEvaluation: true,
     });
     if (!ratchetResult.ok) {
       ok = false;
@@ -1021,10 +1023,10 @@ export function runMissionGate(
   };
   let mission = store.recordGateResult(m.id, gateId, { status, result });
 
-  // Unintegrated gate execution is diagnostic only: never mark the mission completed
-  // and never delete lane worktrees here. Stage 6 integrateMission is the sole completion
-  // and promotion authority after merging lanes, auditing contracts, and running private holdouts.
-  if (!ok) {
+  // Unintegrated gate execution is diagnostic only: never mark the mission completed,
+  // never delete lane worktrees here, and never reopen an already-completed mission or
+  // regress state on optional gate failures.
+  if (!ok && m.state !== "completed" && gate.required !== false) {
     mission = store.setMissionState(m.id, "verifying", { failedGate: gateId });
   }
   return {

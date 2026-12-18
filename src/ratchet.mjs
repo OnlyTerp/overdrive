@@ -463,6 +463,7 @@ export function evaluateRatchet(
     holdoutMetrics = null,
     holdoutExitCode = null,
     expectedNonce = null,
+    deferHoldoutEvaluation = false,
   } = {},
 ) {
   const publicSpec = stripPrivateRatchetFields(spec);
@@ -473,11 +474,16 @@ export function evaluateRatchet(
       spec?.holdoutMetrics !== undefined ||
       spec?.holdoutMetricsSpec !== undefined,
   );
+  const isDeferredHoldoutOnlyMarker =
+    Boolean(deferHoldoutEvaluation) &&
+    !hasHoldoutSpecFields &&
+    spec?.holdoutConfigured === true &&
+    (spec?.metrics === undefined || (Array.isArray(spec.metrics) && spec.metrics.length === 0));
   const isHoldoutOnlySpec =
-    hasHoldoutSpecFields &&
+    (hasHoldoutSpecFields || isDeferredHoldoutOnlyMarker) &&
     (spec?.metrics === undefined || (Array.isArray(spec.metrics) && spec.metrics.length === 0));
 
-  const rawSpecCheck = validateRatchetSpec(spec, { allowHoldout: true });
+  const rawSpecCheck = validateRatchetSpec(spec, { allowHoldout: !isDeferredHoldoutOnlyMarker });
   const baseSpecErrors = (rawSpecCheck.errors || []).filter(
     (e) => !(isHoldoutOnlySpec && e === "ratchet.metrics must be a non-empty array"),
   );
@@ -602,7 +608,7 @@ export function evaluateRatchet(
   if (holdoutConfigured) {
     if (holdoutExitCode !== null || holdoutMetrics !== null) {
       holdoutPassed = evaluateHoldoutChecks(spec, holdoutExitCode, holdoutMetrics, violations);
-    } else if (!hasPublicMetrics) {
+    } else if (!hasPublicMetrics && !isDeferredHoldoutOnlyMarker) {
       holdoutPassed = false;
       violations.push("HOLDOUT_FAILED: holdout-only spec requires holdout execution result");
     } else {

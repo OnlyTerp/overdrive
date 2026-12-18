@@ -1949,5 +1949,64 @@ describe("Wave 3 P1 Hardening: routing quota cap, per-account isolation, brief s
     const cleanBranchOut = ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-clean-branch" });
     assert.equal(cleanBranchOut.ok, true);
     assert.match(readFileSync(path.join(vmWt, "src", "core", "from-cloud.mjs"), "utf8"), /777/);
+
+    // 5. Security regression: untrusted cloud branch with mode 120000 symlinked parent dir MUST be rejected
+    //    BEFORE mirroring untracked files from targetDir, leaving zero files written outside staging!
+    const outsideEscapeDir = makeTempDir("w4-escape-outside");
+    runGit(repo, "checkout", "-b", "cloud/w4-symlink-dir-escape", frozen.freezeCommit);
+    const symDirBlob = spawnSync("git", ["-C", repo, "hash-object", "-w", "--stdin"], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+      input: outsideEscapeDir.replaceAll("\\", "/"),
+    });
+    assert.equal(symDirBlob.status, 0);
+    runGit(repo, "update-index", "--add", "--cacheinfo", "120000", symDirBlob.stdout.trim(), "src/core/escape-dir");
+    runGit(repo, "commit", "-m", "malicious mode 120000 directory symlink");
+    runGit(repo, "checkout", "-");
+
+    mkdirSync(path.join(vmWt, "src", "core", "escape-dir"), { recursive: true });
+    writeFileSync(path.join(vmWt, "src", "core", "escape-dir", "pwn.txt"), "SHOULD_NOT_ESCAPE\n", "utf8");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "vm-lane", { branchRef: "cloud/w4-symlink-dir-escape" }),
+      (err) => err?.code === "SYMLINK_FORBIDDEN",
+    );
+    assert.equal(existsSync(path.join(outsideEscapeDir, "pwn.txt")), false, "must NEVER write outside stagingDir via symlinked parent");
+    rmSync(path.join(vmWt, "src", "core", "escape-dir"), { recursive: true, force: true });
+
+    // 6. Partially staged file in patch mode (index=v2-staged, worktree=v3-unstaged): patch targeting worktree v3 applies cleanly!
+    writeFileSync(path.join(vmWt, "src", "core", "worker.mjs"), "export const run = () => 'v2-staged';\n", "utf8");
+    runGit(vmWt, "add", "src/core/worker.mjs");
+    writeFileSync(path.join(vmWt, "src", "core", "worker.mjs"), "export const run = () => 'v3-unstaged';\n", "utf8");
+    const partialPatch = [
+      "diff --git a/src/core/worker.mjs b/src/core/worker.mjs",
+      "--- a/src/core/worker.mjs",
+      "+++ b/src/core/worker.mjs",
+      "@@ -1 +1 @@",
+      "-export const run = () => 'v3-unstaged';",
+      "+export const run = () => 'v4-patched';",
+      "",
+    ].join("\n");
+    const partialSha = createHash("sha256").update(Buffer.from(partialPatch, "utf8")).digest("hex");
+    const partialPatchOut = ingestCloudArtifact(store, m.id, "vm-lane", {
+      patchText: partialPatch,
+      expectedSha256: partialSha,
+    });
+    assert.equal(partialPatchOut.ok, true);
+    assert.match(readFileSync(path.join(vmWt, "src", "core", "worker.mjs"), "utf8"), /v4-patched/);
+
+    // 7. Stale dead-PID .lock recovery on forceRetry: true (reclaims abandoned lock from dead PID without blocking forever!)
+    const staleDir = makeTempDir("w4-stale-lock");
+    const staleFirst = claimSingleAttemptKey("stale-m", "lane-1", "codex-cloud", staleDir);
+    staleFirst.update({ status: "failed_no_retry" });
+    writeFileSync(
+      `${staleFirst.recordPath}.lock`,
+      JSON.stringify({ pid: 99999999, key: staleFirst.key, at: "2026-01-01T00:00:00.000Z" }),
+      "utf8",
+    );
+    const recovered = claimSingleAttemptKey("stale-m", "lane-1", "codex-cloud", staleDir, { forceRetry: true });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.record.retryCount, 1);
+    assert.deepEqual(readdirSync(staleDir).filter((f) => f.endsWith(".lock")), []);
   });
 });

@@ -556,6 +556,9 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
           ...(body.routingMode !== undefined ? { routingMode: body.routingMode } : {}),
           ...(body.activeHarness !== undefined ? { activeHarness: body.activeHarness } : {}),
           ...(body.privateHoldoutRef !== undefined ? { privateHoldoutRef: body.privateHoldoutRef } : {}),
+          ...(body.preservePrivateHoldouts !== undefined
+            ? { preservePrivateHoldouts: parseStrictBool(body.preservePrivateHoldouts, false) }
+            : {}),
           fleet: fleetOverride,
         });
         return send(out.ok ? 200 : 400, out);

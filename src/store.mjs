@@ -638,7 +638,17 @@ export class OverdriveStore extends EventEmitter {
   /** Validate topology & routing mechanically and save contracts + lanes + gates. */
   planMission(
     missionId,
-    { sharedContracts = [], lanes = [], gates = [], routingMode, activeHarness, fleet, privateHoldoutRef = null, privateDir = null } = {},
+    {
+      sharedContracts = [],
+      lanes = [],
+      gates = [],
+      routingMode,
+      activeHarness,
+      fleet,
+      privateHoldoutRef = null,
+      privateDir = null,
+      preservePrivateHoldouts = false,
+    } = {},
   ) {
     const m = this.requireMission(missionId);
     if (["swarming", "verifying", "completed"].includes(m.state)) {
@@ -687,6 +697,12 @@ export class OverdriveStore extends EventEmitter {
     // Enforce git-repo containment on privateDir before mutating SQLite or disk.
     privateHoldoutPath(m.id, privateDir);
 
+    const allowedHoldoutKeys = new Set([
+      "mission",
+      ...check.normalized.lanes.map((l) => `lane:${l.id}`),
+      ...check.normalized.gates.map((g) => `gate:${g.id}`),
+    ]);
+
     // Fail-closed import and validation of pre-extracted coordinator-private holdouts.
     const nextHoldoutMap = {};
     if (privateHoldoutRef !== null && privateHoldoutRef !== undefined) {
@@ -721,11 +737,6 @@ export class OverdriveStore extends EventEmitter {
           mission: m,
         };
       }
-      const allowedHoldoutKeys = new Set([
-        "mission",
-        ...check.normalized.lanes.map((l) => `lane:${l.id}`),
-        ...check.normalized.gates.map((g) => `gate:${g.id}`),
-      ]);
       const holdoutErrors = [];
       for (const [hKey, hSpec] of Object.entries(importedHoldouts)) {
         if (!allowedHoldoutKeys.has(hKey)) {
@@ -753,9 +764,26 @@ export class OverdriveStore extends EventEmitter {
       if (holdoutErrors.length > 0) {
         return { ok: false, errors: holdoutErrors, collisions: [], mission: m };
       }
+    } else if (preservePrivateHoldouts === true) {
+      // Studio plan edits do not expose private holdout definitions to the browser:
+      // preserve mission-level and surviving lane/gate holdouts while pruning removed IDs.
+      let priorHoldouts = null;
+      try {
+        priorHoldouts = loadPrivateHoldout(m.id, null, privateDir);
+      } catch (err) {
+        if (err?.code === "PRIVATE_DIR_IN_GIT_REPO") throw err;
+        priorHoldouts = null;
+      }
+      if (priorHoldouts && typeof priorHoldouts === "object" && !Array.isArray(priorHoldouts)) {
+        for (const [hKey, hSpec] of Object.entries(priorHoldouts)) {
+          if (allowedHoldoutKeys.has(hKey) && hSpec && typeof hSpec === "object" && !Array.isArray(hSpec)) {
+            nextHoldoutMap[hKey] = hSpec;
+          }
+        }
+      }
     }
 
-    // Merge inline lane/gate private holdout overrides over any imported entries.
+    // Merge inline lane/gate private holdout overrides over any imported/preserved entries.
     for (const l of resolved.lanes) {
       const raw = rawById.get(l.id) || {};
       const privLane = extractPrivateHoldoutFields(raw.ratchet || l.ratchet);
@@ -765,6 +793,31 @@ export class OverdriveStore extends EventEmitter {
       const rawGate = rawGateById.get(g.id) || {};
       const privGate = extractPrivateHoldoutFields(rawGate.ratchet || g.ratchet);
       if (privGate) nextHoldoutMap[`gate:${g.id}`] = privGate;
+    }
+
+    // Fail closed if any lane/gate declares a holdout-only public marker (`holdoutConfigured: true`
+    // without public metrics) that has no backing private holdout definition.
+    const missingBackingHoldouts = [];
+    for (const l of resolved.lanes) {
+      const r = l.ratchet;
+      const hasPubMetrics = Array.isArray(r?.metrics) && r.metrics.length > 0;
+      if (r?.holdoutConfigured === true && !hasPubMetrics && !Object.hasOwn(nextHoldoutMap, `lane:${l.id}`)) {
+        missingBackingHoldouts.push(
+          `MISSING_PRIVATE_HOLDOUT: Lane "${l.id}" declares holdoutConfigured without a matching private holdout.`,
+        );
+      }
+    }
+    for (const g of check.normalized.gates) {
+      const r = g.ratchet;
+      const hasPubMetrics = Array.isArray(r?.metrics) && r.metrics.length > 0;
+      if (r?.holdoutConfigured === true && !hasPubMetrics && !Object.hasOwn(nextHoldoutMap, `gate:${g.id}`)) {
+        missingBackingHoldouts.push(
+          `MISSING_PRIVATE_HOLDOUT: Gate "${g.id}" declares holdoutConfigured without a matching private holdout.`,
+        );
+      }
+    }
+    if (missingBackingHoldouts.length > 0) {
+      return { ok: false, errors: missingBackingHoldouts, collisions: [], mission: m };
     }
 
     this.tx(() => {
