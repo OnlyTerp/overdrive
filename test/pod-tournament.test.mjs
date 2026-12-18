@@ -14,6 +14,7 @@ import { createToolHandler } from "../src/mcp.mjs";
 import { validateTopology } from "../src/partition.mjs";
 import { defaultTestScratchBase } from "../src/paths.mjs";
 import {
+  assertValidTournamentId,
   compactPass1Outputs,
   FAILED_STATES,
   getPodTournamentStatus,
@@ -21,6 +22,7 @@ import {
   SEED_CONTEXT_MAX_BYTES,
   TERMINAL_STATES,
 } from "../src/pod-tournament.mjs";
+import { loadPrivateHoldout } from "../src/ratchet.mjs";
 import { startStudioServer } from "../src/server.mjs";
 import { OverdriveStore } from "../src/store.mjs";
 import { extractTopologyFromAdhdSession, extractTopologyFromText } from "../src/topology-extractor.mjs";
@@ -635,6 +637,279 @@ describe("Overdrive Pod-Tournament runner & fail-closed topology extractor (9fc1
           }),
         new RegExp(`ended with state "${failState}"`, "i"),
       );
+    }
+  });
+});
+
+describe("Wave 3 P0/P1 Hardening: tournamentId traversal, resume deadlocks & topology extractor (43db6ac1 + 72e39e8f)", () => {
+  it("43db6ac1 negative control: rejects path-traversal and invalid tournamentId BEFORE any DB/FS/network side effect", async () => {
+    const dataDir = makeTempDir("pod-trav-data");
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    for (const badId of [
+      "../../outside",
+      "../escape",
+      "a/b",
+      "a\\b",
+      "C:\\temp\\pwn",
+      "",
+      "   ",
+      "bad.dot",
+      "-leading-dash",
+    ]) {
+      assert.throws(() => assertValidTournamentId(badId), /INVALID_TOURNAMENT_ID/);
+      let fetchCalled = false;
+      await assert.rejects(
+        () =>
+          runPodTournament(store, {
+            tournamentId: badId,
+            adhdOrigin: "http://127.0.0.1:65432",
+            goal: "Should never escape dataDir",
+            totalThinkers: 8,
+            fetchImpl: async () => {
+              fetchCalled = true;
+              throw new Error("must not call fetch for invalid tournamentId");
+            },
+          }),
+        (err) => err?.status === 400 && /INVALID_TOURNAMENT_ID/.test(err.message),
+      );
+      assert.equal(fetchCalled, false);
+    }
+    assert.equal(store.listPodTournaments().length, 0);
+  });
+
+  it("43db6ac1 crash-resume: never re-polls terminally failed Pass 1/Pass 2 sessions and rotates requestId on retry & HTTP 409 conflict", async () => {
+    let seq = 0;
+    const pollCounts = new Map();
+    const requestIdsSeen = [];
+    const sessionStates = new Map();
+    const sessionDocs = new Map();
+    const conflictOnceRequestIds = new Set(["w3-resume-1:pod-1", "w3-resume-1:apex"]);
+    const conflictReturned = new Set();
+
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url || "/", `http://${req.headers.host}`);
+      const send = (status, body) => {
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(body));
+      };
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+      if (url.pathname === "/api/runtime/start") {
+        requestIdsSeen.push(body.requestId);
+        // Simulate mid-launch 409 requestId conflict on initial pod-1 & apex requestIds
+        if (conflictOnceRequestIds.has(body.requestId) && !conflictReturned.has(body.requestId)) {
+          conflictReturned.add(body.requestId);
+          return send(409, { error: `requestId "${body.requestId}" conflict with prior mid-launch payload` });
+        }
+        seq += 1;
+        const sid = `sess-w3-${seq}`;
+        // Fail pod-2's first attempt AND apex's first non-409 attempt so resume must recover with new requestIds!
+        if (body.requestId === "w3-resume-1:pod-2") {
+          sessionStates.set(sid, ["running", "failed"]);
+        } else if (body.requestId === "w3-resume-1:apex:attempt-2") {
+          sessionStates.set(sid, ["running", "interrupted"]);
+        } else {
+          sessionStates.set(sid, ["running", "completed"]);
+        }
+        const isApex = body.requestId.includes(":apex");
+        sessionDocs.set(
+          sid,
+          isApex
+            ? `# Apex Final\n\`\`\`json\n${JSON.stringify(VALID_APEX_TOPOLOGY)}\n\`\`\`\n`
+            : `# Pass 1 ${body.requestId}\nSynthesis done.\n`,
+        );
+        return send(200, { ok: true, sessionId: sid, run: { sessionId: sid, state: "ready" } });
+      }
+
+      if (url.pathname === "/api/tools") {
+        const sid = body.arguments?.sessionId;
+        const states = sessionStates.get(sid);
+        if (!states) return send(404, { error: "unknown session" });
+        const count = pollCounts.get(sid) || 0;
+        pollCounts.set(sid, count + 1);
+        const st = states[Math.min(count, states.length - 1)];
+        return send(200, { sessionId: sid, run: { sessionId: sid, state: st, detail: st === "completed" ? "" : `sim ${st}` } });
+      }
+
+      if (url.pathname === "/api/runtime/document") {
+        const sid = body.sessionId;
+        return send(200, { sessionId: sid, markdown: sessionDocs.get(sid) || "" });
+      }
+
+      return send(404, { error: "not found" });
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    cleanupFns.push(
+      () =>
+        new Promise((resolve) => {
+          server.close(resolve);
+          server.closeAllConnections?.();
+        }),
+    );
+
+    const dataDir = makeTempDir("pod-w3-resume");
+    const privDir = makeTempDir("pod-w3-priv");
+    const prevPriv = process.env.OVERDRIVE_PRIVATE_DIR;
+    process.env.OVERDRIVE_PRIVATE_DIR = privDir;
+    cleanupFns.push(() => {
+      if (prevPriv === undefined) delete process.env.OVERDRIVE_PRIVATE_DIR;
+      else process.env.OVERDRIVE_PRIVATE_DIR = prevPriv;
+    });
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    // Run 1: pod-1 recovers from 409 via attempt-2; pod-2 fails in ADHD -> fails closed and records pod-2 failure
+    await assert.rejects(
+      () =>
+        runPodTournament(store, {
+          tournamentId: "w3-resume-1",
+          adhdOrigin: origin,
+          goal: "Wave 3 resume verification",
+          totalThinkers: 8,
+          pollIntervalMs: 10,
+        }),
+      /ended with state "failed"/i,
+    );
+    const afterRun1 = store.getPodTournament("w3-resume-1");
+    const deadPod2Sid = afterRun1.pass1Sessions.find((s) => s.podId === "pod-2").sessionId;
+    const deadPod2PollsBeforeResume = pollCounts.get(deadPod2Sid);
+
+    // Run 2 (Resume 1): MUST NOT re-poll deadPod2Sid; launches pod-2:attempt-2, then Pass 2 recovers from 409 -> hits interrupted on attempt-2
+    await assert.rejects(
+      () =>
+        runPodTournament(store, {
+          tournamentId: "w3-resume-1",
+          adhdOrigin: origin,
+          pollIntervalMs: 10,
+        }),
+      /ended with state "interrupted"/i,
+    );
+    assert.equal(pollCounts.get(deadPod2Sid), deadPod2PollsBeforeResume, "dead Pass 1 session must NEVER be re-polled on resume");
+    assert.ok(requestIdsSeen.includes("w3-resume-1:pod-2:attempt-2"));
+
+    const afterRun2 = store.getPodTournament("w3-resume-1");
+    const deadApexSid = afterRun2.pass2SessionId;
+    const deadApexPollsBeforeResume = pollCounts.get(deadApexSid);
+    assert.equal(afterRun2.pass2Meta.status, "interrupted");
+
+    // Run 3 (Resume 2): MUST NOT re-poll deadApexSid; launches apex:attempt-3 and completes!
+    const finalRes = await runPodTournament(store, {
+      tournamentId: "w3-resume-1",
+      adhdOrigin: origin,
+      pollIntervalMs: 10,
+    });
+    assert.equal(finalRes.ok, true);
+    assert.equal(finalRes.tournament.status, "completed");
+    assert.equal(pollCounts.get(deadApexSid), deadApexPollsBeforeResume, "dead Pass 2 session must NEVER be re-polled on resume");
+    assert.ok(requestIdsSeen.includes("w3-resume-1:apex:attempt-3"));
+    assert.equal(finalRes.hasPrivateHoldouts, true);
+    assert.ok(finalRes.privateHoldoutRef);
+    assert.equal(Object.hasOwn(finalRes.planPayload, "ratchet"), false, "planPayload must not emit unsupported top-level ratchet");
+    assert.equal(JSON.stringify(finalRes).includes("secret_holdout_check.mjs"), false, "JSON output must never leak private holdoutCmd");
+
+    // Private holdouts were persisted in OVERDRIVE_PRIVATE_DIR under privateHoldoutRef!
+    const savedHoldouts = loadPrivateHoldout(finalRes.privateHoldoutRef, null, privDir);
+    assert.ok(savedHoldouts?.mission?.holdoutCmd?.includes("private_gate_holdout.mjs"));
+    assert.ok(savedHoldouts?.["lane:core-lane"]?.holdoutCmd?.includes("secret_holdout_check.mjs"));
+  });
+
+  it("72e39e8f: preserves private holdouts cleanly into planMission, omits unsupported planPayload.ratchet, rejects malformed lane ratchets, and parses tricky Markdown notebooks", async () => {
+    const privDir = makeTempDir("topo-w3-priv");
+    const dataDir = makeTempDir("topo-w3-data");
+    const repoDir = makeTempDir("topo-w3-repo");
+    const prevPriv = process.env.OVERDRIVE_PRIVATE_DIR;
+    process.env.OVERDRIVE_PRIVATE_DIR = privDir;
+    cleanupFns.push(() => {
+      if (prevPriv === undefined) delete process.env.OVERDRIVE_PRIVATE_DIR;
+      else process.env.OVERDRIVE_PRIVATE_DIR = prevPriv;
+    });
+
+    // 1. Tricky Markdown notebook: earlier ```js block + unrelated ```json snippet + prose with unmatched double quote `6" display` + final topology!
+    const trickyFencedNotebook = [
+      "# Research Notebook",
+      'We measured latency on a 6" panel and noted "unclosed quote in prose.',
+      "```js",
+      'const sample = "{ not json }";',
+      "```",
+      "Here is an unrelated example snippet:",
+      "```json",
+      '{"unrelated": true, "note": "ignore me"}',
+      "```",
+      'Another unmatched "quote before final Apex output:',
+      "```json",
+      JSON.stringify(VALID_APEX_TOPOLOGY, null, 2),
+      "```",
+    ].join("\n");
+
+    const extracted = extractTopologyFromText(trickyFencedNotebook, { persistHoldouts: true, privateDir: privDir });
+    assert.equal(extracted.ok, true, extracted.errors.join("; "));
+    assert.equal(extracted.hasPrivateHoldouts, true);
+    assert.deepEqual(extracted.privateHoldoutKeys.sort(), ["lane:core-lane", "mission"]);
+    assert.ok(extracted.privateHoldoutRef);
+    assert.equal(Object.hasOwn(extracted.planPayload, "ratchet"), false, "planPayload must NOT emit unsupported top-level ratchet");
+    assert.equal(JSON.stringify(extracted).includes("secret_holdout_check.mjs"), false);
+    assert.equal(JSON.stringify(extracted).includes("super-secret"), false);
+    assert.ok(extracted.privateHoldouts?.["lane:core-lane"]?.holdoutCmd?.includes("secret_holdout_check.mjs"));
+
+    // Also test unfenced final topology after an earlier unrelated fenced JSON block AND unmatched double quotes in prose!
+    const trickyUnfencedNotebook = [
+      "# Unfenced Final Synthesis",
+      "```json",
+      '{"draft": "unrelated fenced snippet"}',
+      "```",
+      'Prose with unmatched "double quote and 12" ruler before raw JSON:',
+      JSON.stringify(VALID_APEX_TOPOLOGY),
+    ].join("\n");
+    const extractedUnfenced = extractTopologyFromText(trickyUnfencedNotebook);
+    assert.equal(extractedUnfenced.ok, true, extractedUnfenced.errors.join("; "));
+    assert.equal(extractedUnfenced.topology.lanes.length, 2);
+
+    // End-to-end: planning a mission from extracted.planPayload via MCP overdrive_plan imports ALL private holdouts!
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+    const mission = store.createMission({ title: "Apex Planned", goal: "Keep private holdouts", repoRoot: repoDir });
+    const handler = createToolHandler(store);
+    const planOut = await handler("overdrive_plan", {
+      missionId: mission.id,
+      ...extracted.planPayload,
+    });
+    assert.equal(planOut.ok, true, (planOut.errors || []).join("; "));
+    const missionHoldouts = loadPrivateHoldout(mission.id, null, privDir);
+    assert.ok(missionHoldouts?.mission?.holdoutCmd?.includes("private_gate_holdout.mjs"));
+    assert.ok(missionHoldouts?.["lane:core-lane"]?.holdoutCmd?.includes("secret_holdout_check.mjs"));
+    assert.equal(missionHoldouts?.["lane:core-lane"]?.holdoutEnv?.SECRET_KEY, "super-secret");
+
+    // 2. Negative controls: malformed lane & gate ratchets (string, number, null, array, bad metrics) MUST fail closed!
+    for (const badLaneRatchet of ["not-an-object", 42, null, [], { metrics: [] }]) {
+      const doc = JSON.stringify({
+        sharedContracts: [],
+        lanes: [{ id: "bad-lane", ownedGlobs: ["src/**"], verifyCmd: "node -v", ratchet: badLaneRatchet }],
+        ownedRegions: [],
+        gates: [],
+        ratchet: null,
+      });
+      const res = extractTopologyFromText(doc);
+      assert.equal(res.ok, false, `malformed lane ratchet ${JSON.stringify(badLaneRatchet)} must fail closed`);
+      assert.ok(res.errors.some((e) => /ratchet/i.test(e)));
+    }
+
+    for (const badGateRatchet of ["bad-gate-ratchet", 123, null, []]) {
+      const doc = JSON.stringify({
+        sharedContracts: [],
+        lanes: [{ id: "ok-lane", ownedGlobs: ["src/**"], verifyCmd: "node -v" }],
+        ownedRegions: [],
+        gates: [{ id: "g1", cmd: "node -v", ratchet: badGateRatchet }],
+        ratchet: null,
+      });
+      const res = extractTopologyFromText(doc);
+      assert.equal(res.ok, false, `malformed gate ratchet ${JSON.stringify(badGateRatchet)} must fail closed`);
+      assert.ok(res.errors.some((e) => /ratchet/i.test(e)));
     }
   });
 });

@@ -8,7 +8,9 @@ import { planPodTournament } from "../src/adhd-bridge.mjs";
 import {
   ASSISTANT_IDS,
   buildAssistantAssignment,
+  evaluateAccountPool,
   mergeTeamBriefIntoPool,
+  parseBriefTimestamp,
   readAccountPool,
   readTeamBrief,
   selectAssistantForRole,
@@ -1441,5 +1443,238 @@ describe("cloud-fleet Wave 2: hardened spend ledger, secret scanner & devin-vm p
     assert.equal(capturedBridgeArgs[0], "/runtime/dynamic/devin-bridge.mjs");
     assert.equal(capturedBridgeArgs[1], "call");
     assert.equal(capturedBridgeArgs[2], "vm_status");
+  });
+});
+
+describe("Wave 3 P1 Hardening: routing quota cap, per-account isolation, brief staleness & cloud ingest (9677c034 + 2f407c02)", () => {
+  it("9677c034: enforces >=80% live usage caps on FRESH pool snapshots without poisoning healthy sibling accounts", () => {
+    const now = new Date("2026-12-18T08:00:00Z");
+    const tenMinAgo = new Date(now.getTime() - 10 * 60_000).toISOString();
+    const freshPool = evaluateAccountPool(
+      {
+        updated_at: tenMinAgo,
+        accounts: {
+          claude_1_200: { provider: "anthropic", status: "ok", quota_remaining: 0.9, used_percent: 20, observed_at: tenMinAgo },
+          claude_2_200: { provider: "anthropic", status: "ok", quota_remaining: 0.9, used_percent: 15, observed_at: tenMinAgo },
+          dot: { provider: "openai", status: "ok", quota_remaining: 0.85, used_percent: 10, observed_at: tenMinAgo },
+          dot2: { provider: "openai", status: "ok", quota_remaining: 0.85, used_percent: 10, observed_at: tenMinAgo },
+        },
+      },
+      { now },
+    );
+    assert.equal(freshPool.summary.eligible, 4);
+
+    // Live brief shows claude_1_200 at 94% (>=80% cap!) and claude_2_200 healthy at 18%;
+    // and ONLY dot at 91% (dot2 unmentioned -> must NOT be poisoned by dot!).
+    const liveBrief = {
+      available: true,
+      asOf: now.getTime() - 30_000, // Millisecond epoch!
+      usage: {
+        windows: [
+          ["claude_code@claude_1_200", "5h", 0.94],
+          ["claude_code@claude_2_200", "5h", 0.18],
+          ["codex@dot", "5h", 0.91],
+        ],
+      },
+    };
+
+    const merged = mergeTeamBriefIntoPool(freshPool, liveBrief, { now });
+    assert.equal(merged.accounts.claude_1_200.eligible, false, "fresh pool account >=80% in live brief MUST be capped");
+    assert.equal(merged.accounts.claude_1_200.reason, "brief_window_usage_high");
+    assert.equal(merged.accounts.claude_2_200.eligible, true, "healthy sibling claude_2_200 must NOT be poisoned");
+    assert.equal(merged.accounts.dot.eligible, false, "fresh dot >=80% in live brief MUST be capped");
+    assert.equal(merged.accounts.dot2.eligible, true, "healthy sibling dot2 must NOT be poisoned by codex@dot");
+
+    // Routing failover selects healthy sibling claude_2_200 (never capped claude_1_200!) and dot2 (never capped dot!)
+    const fleet = detectFleet({
+      accountPool: freshPool,
+      teamBrief: liveBrief,
+      accountPoolOpts: { now },
+      claude: true,
+      codex: true,
+      devin: false,
+      antigravity: false,
+      claudeCloud: { ready: true, path: "/mock/claude.ps1" },
+      codexCloud: { ready: true },
+      aipc: false,
+      connectAnything: false,
+    });
+    assert.equal(fleet.infra.teamBriefSummary.fresh, true);
+    assert.equal(fleet.infra.teamBriefSummary.asOfIso, new Date(now.getTime() - 30_000).toISOString());
+
+    const routed = resolveMissionRouting(
+      { routingMode: "playbook-auto", activeHarness: "claude" },
+      [
+        { id: "h1", complexity: "hard", ownedGlobs: ["src/a/**"], verifyCmd: "node -v" },
+        { id: "h2", complexity: "hard", ownedGlobs: ["src/b/**"], verifyCmd: "node -v" },
+      ],
+      fleet,
+      { preferCloud: true },
+    );
+    assert.equal(routed.lanes[0].worker.account, "claude_2_200");
+    assert.equal(routed.lanes[1].worker.account, "dot2");
+  });
+
+  it("9677c034: selectAssistantForRole enforces brief timestamp staleness, handles ms vs sec epochs cleanly, and isolates per-account assistant caps", () => {
+    const now = new Date("2026-12-18T08:00:00Z");
+    const msEpoch = now.getTime() - 120_000;
+    const secEpoch = Math.floor(msEpoch / 1000);
+
+    // Millisecond vs second epoch normalization must NEVER produce year +058852 or throw RangeError
+    const tsMs = parseBriefTimestamp(msEpoch, now.getTime());
+    const tsSec = parseBriefTimestamp(secEpoch, now.getTime());
+    assert.equal(tsMs.fresh, true);
+    assert.equal(tsSec.fresh, true);
+    assert.equal(tsMs.iso, new Date(msEpoch).toISOString());
+    assert.equal(tsSec.iso, new Date(secEpoch * 1000).toISOString());
+    assert.match(tsMs.iso, /^2026-12-18T07:58:/);
+
+    // 1. Millisecond epoch in teamBrief -> valid observedAt ISO string (not corrupted future date)
+    const freshMsBrief = {
+      available: true,
+      asOf: msEpoch,
+      members: [{ id: "muse_ai", name: "Muse AI", wake: "webhook" }],
+    };
+    const msSel = selectAssistantForRole("research", { teamBrief: freshMsBrief, now });
+    assert.equal(msSel.selected, "muse_ai");
+    assert.equal(msSel.verified, true);
+    assert.equal(msSel.observedAt, new Date(msEpoch).toISOString());
+
+    // 2. Negative controls: stale (>24h), future (>+5m), or missing brief timestamps MUST NOT select or verify
+    for (const [label, badAsOf, expectedReason] of [
+      ["stale_48h", now.getTime() - 48 * 3600_000, "brief_observation_stale"],
+      ["future_2h", now.getTime() + 2 * 3600_000, "brief_observation_in_future"],
+      ["missing", null, "brief_timestamp_missing"],
+    ]) {
+      const badBrief = {
+        available: true,
+        asOf: badAsOf,
+        members: [{ id: "muse_ai", name: "Muse AI", wake: "webhook" }],
+      };
+      const sel = selectAssistantForRole("research", { teamBrief: badBrief, now });
+      assert.equal(sel.selected, null, `${label} brief must not select assistant`);
+      assert.equal(sel.noRoute, true);
+      assert.ok(sel.evaluated.some((e) => e.assistant === "muse_ai" && e.reason === expectedReason));
+    }
+
+    // 3. Per-account cap in selectAssistantForRole: codex@dot saturated (95%), codex@dot2 healthy (15%) -> fails over cleanly to dot2!
+    const acctBrief = {
+      available: true,
+      asOf: msEpoch,
+      members: [{ id: "dot" }, { id: "dot2" }],
+      usage: {
+        windows: [
+          ["codex@dot", "5h", 0.95],
+          ["codex@dot2", "5h", 0.15],
+        ],
+      },
+    };
+    const astraSel = selectAssistantForRole("astra", { teamBrief: acctBrief, now });
+    assert.equal(astraSel.selected, "dot2");
+    assert.equal(astraSel.verified, true);
+    assert.ok(astraSel.evaluated.some((e) => e.assistant === "dot" && e.reason === "brief_window_usage_high"));
+  });
+
+  it("2f407c02: ingestCloudArtifact fetches fresh remote refs over stale local refs, preserves repo core.autocrlf, and enforces cumulative dirty-worktree patch scope", () => {
+    const repo = initTempGitRepo();
+    writeFileSync(path.join(repo, "src", "other.mjs"), "export const other = 1;\n", "utf8");
+    runGit(repo, "add", "src/other.mjs");
+    runGit(repo, "commit", "-m", "add other");
+
+    // Pin host repo core.autocrlf = true to prove ingestCloudArtifact NEVER mutates shared .git/config!
+    runGit(repo, "config", "--local", "core.autocrlf", "true");
+
+    const bareRemote = makeTempDir("w3-bare-origin");
+    runGit(bareRemote, "init", "--bare");
+    runGit(repo, "remote", "add", "origin", bareRemote);
+
+    const dataDir = makeTempDir("w3-ing-data");
+    const wtBase = makeTempDir("w3-ing-wt");
+    const prevWt = process.env.OVERDRIVE_WT_ROOT;
+    process.env.OVERDRIVE_WT_ROOT = wtBase;
+    cleanupFns.push(() => {
+      if (prevWt === undefined) delete process.env.OVERDRIVE_WT_ROOT;
+      else process.env.OVERDRIVE_WT_ROOT = prevWt;
+    });
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+    const m = store.createMission({ title: "Wave 3 Cloud Ingest", goal: "Fresh fetch + no config mutation + cumulative patch audit", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -v" }],
+    });
+    store.freezeContracts(m.id);
+    const { mission: frozen } = provisionWorktrees(store, m.id);
+    const coreWt = frozen.lanes[0].worktreePath;
+
+    // 1. Create stale local ref `cloud/fresh-branch` at v1, push v2 to bare remote from a separate clone
+    runGit(repo, "checkout", "-b", "cloud/fresh-branch", frozen.freezeCommit);
+    writeFileSync(path.join(repo, "src", "core", "fresh.mjs"), "export const ver = 'v1-stale';\n", "utf8");
+    runGit(repo, "add", "src/core/fresh.mjs");
+    runGit(repo, "commit", "-m", "v1 stale cloud commit");
+    runGit(repo, "push", "origin", "cloud/fresh-branch");
+    runGit(repo, "checkout", "-");
+
+    // Push v2 from a second clone so local repo STILL has stale cloud/fresh-branch & origin/cloud/fresh-branch at v1!
+    const clone2 = makeTempDir("w3-cloud-worker-clone");
+    runGit(clone2, "clone", bareRemote, ".");
+    runGit(clone2, "config", "user.name", "Cloud Worker");
+    runGit(clone2, "config", "user.email", "cloud@test.local");
+    runGit(clone2, "checkout", "cloud/fresh-branch");
+    writeFileSync(path.join(clone2, "src", "core", "fresh.mjs"), "export const ver = 'v2-fresh-remote';\n", "utf8");
+    runGit(clone2, "add", "src/core/fresh.mjs");
+    runGit(clone2, "commit", "-m", "v2 fresh cloud commit");
+    runGit(clone2, "push", "origin", "cloud/fresh-branch");
+
+    const branchOut = ingestCloudArtifact(store, m.id, "core", { branchRef: "cloud/fresh-branch", remote: "origin" });
+    assert.equal(branchOut.ok, true);
+    assert.match(readFileSync(path.join(coreWt, "src", "core", "fresh.mjs"), "utf8"), /v2-fresh-remote/);
+    // Shared repo core.autocrlf MUST remain "true"!
+    assert.equal(runGit(repo, "config", "--local", "--get", "core.autocrlf").stdout.trim(), "true");
+
+    // 2. Cumulative patch-mode audit: Patch 1 leaves targetDir dirty; Patch 2 builds ON TOP of Patch 1 cleanly!
+    const shaOf = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+    const patch1 = [
+      "diff --git a/src/core/worker.mjs b/src/core/worker.mjs",
+      "--- a/src/core/worker.mjs",
+      "+++ b/src/core/worker.mjs",
+      "@@ -1 +1 @@",
+      "-export const run = () => 'v1';",
+      "+export const run = () => 'v2-step1';",
+      "",
+    ].join("\n");
+    const patch2 = [
+      "diff --git a/src/core/worker.mjs b/src/core/worker.mjs",
+      "--- a/src/core/worker.mjs",
+      "+++ b/src/core/worker.mjs",
+      "@@ -1 +1 @@",
+      "-export const run = () => 'v2-step1';",
+      "+export const run = () => 'v3-cumulative';",
+      "",
+    ].join("\n");
+    const p1Res = ingestCloudArtifact(store, m.id, "core", { patchText: patch1, expectedSha256: shaOf(patch1) });
+    assert.equal(p1Res.ok, true);
+    const p2Res = ingestCloudArtifact(store, m.id, "core", { patchText: patch2, expectedSha256: shaOf(patch2) });
+    assert.equal(p2Res.ok, true);
+    assert.match(readFileSync(path.join(coreWt, "src", "core", "worker.mjs"), "utf8"), /v3-cumulative/);
+    assert.equal(runGit(repo, "config", "--local", "--get", "core.autocrlf").stdout.trim(), "true");
+
+    // 3. Negative control: pre-existing dirty out-of-scope edit in targetDir MUST be caught cumulatively when Patch 3 arrives!
+    writeFileSync(path.join(coreWt, "src", "other.mjs"), "export const other = 999;\n", "utf8");
+    const patch3 = [
+      "diff --git a/src/core/worker.mjs b/src/core/worker.mjs",
+      "--- a/src/core/worker.mjs",
+      "+++ b/src/core/worker.mjs",
+      "@@ -1 +1 @@",
+      "-export const run = () => 'v3-cumulative';",
+      "+export const run = () => 'v4-blocked';",
+      "",
+    ].join("\n");
+    assert.throws(
+      () => ingestCloudArtifact(store, m.id, "core", { patchText: patch3, expectedSha256: shaOf(patch3) }),
+      (err) => err?.code === "SCOPE_VIOLATION" && /src\/other\.mjs/.test(err.message),
+    );
+    assert.match(readFileSync(path.join(coreWt, "src", "core", "worker.mjs"), "utf8"), /v3-cumulative/);
   });
 });

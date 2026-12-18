@@ -401,7 +401,7 @@ describe("ADHD bridge, HTTP studio security & stdio MCP", () => {
     assert.equal(out.code, 0, out.stderr);
     const replies = out.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
     assert.equal(replies.length, 3);
-    assert.equal(replies[1].result.tools.length, 20);
+    assert.equal(replies[1].result.tools.length, 21);
     assert.equal(replies[1].result.tools.length, TOOLS.length);
     const toolNames = new Set(replies[1].result.tools.map((t) => t.name));
     assert.ok(toolNames.has("overdrive_pod_plan"));
@@ -410,6 +410,7 @@ describe("ADHD bridge, HTTP studio security & stdio MCP", () => {
     assert.ok(toolNames.has("overdrive_pod_extract"));
     assert.ok(toolNames.has("overdrive_assistants"));
     assert.ok(toolNames.has("overdrive_rsi_audit"));
+    assert.ok(toolNames.has("overdrive_stitch_intake"));
     assert.ok(replies[2].result.structuredContent.version);
 
     const store2 = new OverdriveStore(dataDir);

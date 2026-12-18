@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   evaluateAccountPool,
   mergeTeamBriefIntoPool,
+  parseBriefTimestamp,
   readAccountPool,
   readTeamBrief,
   summarizeDegradedAccounts,
@@ -245,8 +246,22 @@ export function detectFleet(overrides = {}) {
       : overrides.skipTeamBrief
         ? null
         : readTeamBrief(overrides.teamBriefOpts || {});
-  const mergedAccountPool = mergeTeamBriefIntoPool(accountPool, teamBrief, overrides.accountPoolOpts || {});
+  const poolOpts = overrides.accountPoolOpts || {};
+  const mergedAccountPool = mergeTeamBriefIntoPool(accountPool, teamBrief, poolOpts);
   const { degradedAccounts, routingWarnings } = summarizeDegradedAccounts(mergedAccountPool);
+  const briefRefNowMs =
+    poolOpts.now !== undefined
+      ? (poolOpts.now instanceof Date ? poolOpts.now.getTime() : Number(poolOpts.now) || Date.parse(poolOpts.now) || Date.now())
+      : (Date.parse(mergedAccountPool?.checkedAt || "") || Date.now());
+  const briefTs =
+    teamBrief && teamBrief.available !== false
+      ? parseBriefTimestamp(teamBrief.asOf, briefRefNowMs, { maxAgeSeconds: poolOpts.maxAgeSeconds ?? 86400 })
+      : null;
+  if (briefTs && !briefTs.fresh) {
+    routingWarnings.push(
+      `team_cli brief timestamp rejected (${briefTs.reason || "stale"}); brief overlay skipped.`,
+    );
+  }
   if (aipcDisabled) {
     routingWarnings.push("aipc offload is disabled (OVERDRIVE_DISABLE_AIPC=1); auto offload will run locally.");
   }
@@ -268,6 +283,9 @@ export function detectFleet(overrides = {}) {
         ? {
             available: Boolean(teamBrief.available),
             asOf: teamBrief.asOf ?? null,
+            asOfIso: briefTs?.iso ?? teamBrief.asOfIso ?? null,
+            fresh: briefTs ? briefTs.fresh : false,
+            stalenessReason: briefTs && !briefTs.fresh ? briefTs.reason : null,
             usageNote: teamBrief.usage?.note || null,
             reason: teamBrief.reason || null,
           }

@@ -425,7 +425,7 @@ export function provisionWorktrees(store, missionId) {
     const wtPath = path.join(baseDir, `${m.slug}-${lane.id}`).replaceAll("\\", "/");
     const branch = `overdrive/${m.slug}/${lane.id}`;
     if (!existsSync(wtPath)) {
-      const r = spawnSync("git", ["-C", m.repoRoot, "worktree", "add", "-B", branch, wtPath, m.freezeCommit], {
+      const r = spawnSync("git", ["-C", m.repoRoot, "-c", "core.autocrlf=false", "worktree", "add", "-B", branch, wtPath, m.freezeCommit], {
         shell: false,
         windowsHide: true,
         encoding: "utf8",
@@ -433,7 +433,6 @@ export function provisionWorktrees(store, missionId) {
       if (r.status !== 0) {
         throw new Error(`git worktree add failed for lane "${lane.id}": ${(r.stderr || r.stdout || "").trim()}`);
       }
-      spawnSync("git", ["-C", wtPath, "config", "core.autocrlf", "false"], { shell: false, windowsHide: true });
     }
     if (Array.isArray(lane.readOnlyMounts) && lane.readOnlyMounts.length > 0) {
       mountReadOnlyJunctions(wtPath, lane.readOnlyMounts);

@@ -1465,3 +1465,126 @@ describe("v0.3.1 Wave 2: unified fail-closed private holdouts, holdoutEnv & hold
     cleanupWorktrees(store, m.id);
   });
 });
+
+describe("Wave 3 P1 Hardening: Stage 6 integrateMission dry-run/partial safety, commit-bound gates & teardown preservation (3670fc9f)", () => {
+  it("never marks mission completed or deletes lane worktrees after dry-run or partial merge, blocks stale SQLite gates, and preserves primary error on teardown failure", async () => {
+    const repo = initMonolithRepo();
+    const initialHead = runGit(repo, "rev-parse", "HEAD").stdout.trim();
+    const dataDir = makeTempDir("w3-int-data");
+    const wtBase = makeTempDir("w3-int-wt");
+    const lockDir = makeTempDir("w3-int-locks");
+    const privDir = makeTempDir("w3-int-priv");
+    const scratchBase = makeTempDir("w3-int-scratch");
+    setTempEnv("OVERDRIVE_WT_ROOT", wtBase);
+    setTempEnv("OVERDRIVE_LOCK_DIR", lockDir);
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+    setTempEnv("OVERDRIVE_SCRATCH_DIR_BASE", scratchBase);
+    setTempEnv("OVERDRIVE_DISABLE_AIPC", "1");
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Wave 3 Stage 6 Safety", goal: "Block early complete, worktree wipe & stale gates", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        { id: "lane-a", title: "Lane A", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -e \"process.exit(0)\"" },
+        { id: "lane-b", title: "Lane B", ownedGlobs: ["src/ui/**"], offload: "local", verifyCmd: "node -e \"process.exit(0)\"" },
+      ],
+      gates: [
+        { id: "g1", title: "Gate 1", cmd: "node -e \"console.log('G1_OK')\"", offload: "local", required: true },
+        { id: "g2", title: "Gate 2", cmd: "node -e \"console.log('G2_OK')\"", offload: "local", required: true },
+      ],
+    });
+    store.freezeContracts(m.id);
+    const { mission: swarming } = provisionWorktrees(store, m.id);
+    const wtA = swarming.lanes.find((l) => l.id === "lane-a").worktreePath;
+    const wtB = swarming.lanes.find((l) => l.id === "lane-b").worktreePath;
+
+    writeFileSync(path.join(wtA, "src", "core", "calc.mjs"), "export const score = () => 111;\n", "utf8");
+    runGit(wtA, "add", "src/core/calc.mjs");
+    runGit(wtA, "commit", "-m", "lane-a update");
+
+    writeFileSync(path.join(wtB, "src", "ui", "badge.mjs"), "export const badge = () => 'w3';\n", "utf8");
+    runGit(wtB, "add", "src/ui/badge.mjs");
+    runGit(wtB, "commit", "-m", "lane-b update");
+
+    assert.equal(auditAndVerifyLane(store, m.id, "lane-a").result.ok, true);
+    assert.equal(auditAndVerifyLane(store, m.id, "lane-b").result.ok, true);
+
+    // 1. Dry-run with cleanupWorktrees: true MUST NOT mark mission completed AND MUST NOT delete lane worktrees!
+    const dryRunOut = await integrateMission(store, m.id, {
+      promoteToRepoRoot: false,
+      cleanupWorktrees: true,
+    });
+    assert.equal(dryRunOut.ok, true, dryRunOut.error);
+    assert.equal(dryRunOut.fastForwarded, false);
+    assert.equal(dryRunOut.missionCompleted, false);
+    assert.equal(dryRunOut.laneWorktreesCleanupSkippedReason, "dry_run_not_promoted");
+    assert.notEqual(store.getMission(m.id).state, "completed", "dry-run must NOT mark mission completed");
+    assert.equal(existsSync(wtA), true, "dry-run must NOT destroy lane-a worktree");
+    assert.equal(existsSync(wtB), true, "dry-run must NOT destroy lane-b worktree");
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 2. Stale SQLite gate bypass blocked: even though g1 & g2 are status="passed" in SQLite from the dry-run commit,
+    //    mutating lane-a produces a NEW integratedCommit, so runGates: false OR single gateId promotion MUST fail with UNVERIFIED_GATES!
+    writeFileSync(path.join(wtA, "src", "core", "calc.mjs"), "export const score = () => 222;\n", "utf8");
+    runGit(wtA, "add", "src/core/calc.mjs");
+    runGit(wtA, "commit", "-m", "lane-a second commit");
+    assert.equal(auditAndVerifyLane(store, m.id, "lane-a").result.ok, true);
+
+    const staleSkipAll = await integrateMission(store, m.id, { runGates: false, promoteToRepoRoot: true });
+    assert.equal(staleSkipAll.ok, false);
+    assert.equal(staleSkipAll.fastForwarded, false);
+    assert.match(staleSkipAll.error, /UNVERIFIED_GATES/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    const stalePartialGate = await integrateMission(store, m.id, { gateId: "g1", promoteToRepoRoot: true });
+    assert.equal(stalePartialGate.ok, false);
+    assert.equal(stalePartialGate.fastForwarded, false);
+    assert.match(stalePartialGate.error, /UNVERIFIED_GATES.*g2/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 3. Partial lane merge (laneIds: ["lane-a"], cleanupWorktrees: true) MUST NOT mark mission completed or destroy lane-b worktree!
+    const partialPromote = await integrateMission(store, m.id, {
+      laneIds: ["lane-a"],
+      promoteToRepoRoot: true,
+      cleanupWorktrees: true,
+    });
+    assert.equal(partialPromote.ok, true, partialPromote.error);
+    assert.equal(partialPromote.partial, true);
+    assert.equal(partialPromote.missionCompleted, false);
+    assert.equal(partialPromote.laneWorktreesCleanupSkippedReason, "partial_lane_integration");
+    assert.notEqual(store.getMission(m.id).state, "completed", "partial lane merge must NOT mark mission completed");
+    assert.equal(existsSync(wtA), true, "partial merge must NOT destroy lane-a worktree");
+    assert.equal(existsSync(wtB), true, "partial merge must NOT destroy unintegrated lane-b worktree");
+
+    // 4. Primary error preservation: teardown exception inside finally MUST NEVER mask primary GATE_FAILED error!
+    const m2 = store.createMission({ title: "Teardown Preservation", goal: "Do not mask primary error", repoRoot: repo });
+    store.planMission(m2.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -e \"process.exit(0)\"" }],
+      gates: [{ id: "g-boom", cmd: "node -e \"process.exit(2)\"", offload: "local", required: true }],
+    });
+    store.freezeContracts(m2.id);
+    const { mission: m2Swarm } = provisionWorktrees(store, m2.id);
+    const m2Wt = m2Swarm.lanes[0].worktreePath;
+    writeFileSync(path.join(m2Wt, "src", "core", "calc.mjs"), "export const score = () => 333;\n", "utf8");
+    runGit(m2Wt, "add", "src/core/calc.mjs");
+    runGit(m2Wt, "commit", "-m", "m2 core");
+    assert.equal(auditAndVerifyLane(store, m2.id, "core").result.ok, true);
+
+    const teardownFailOut = await integrateMission(store, m2.id, {
+      cleanupIntegrateWorktree: async ({ integrateWt }) => {
+        runGit(repo, "worktree", "remove", "--force", integrateWt);
+        throw new Error("SIMULATED_EBUSY_TEARDOWN_ERROR");
+      },
+    });
+    assert.equal(teardownFailOut.ok, false);
+    assert.match(teardownFailOut.error, /GATE_FAILED/, "primary GATE_FAILED error must NOT be masked by teardown error");
+    assert.match(teardownFailOut.cleanup.error, /SIMULATED_EBUSY_TEARDOWN_ERROR/);
+
+    cleanupWorktrees(store, m.id);
+    cleanupWorktrees(store, m2.id);
+  });
+});

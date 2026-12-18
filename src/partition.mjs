@@ -374,6 +374,9 @@ export function validateTopology({ sharedContracts = [], lanes = [], gates = [] 
       }
     }
 
+    if (lane.ratchet !== undefined && (!lane.ratchet || typeof lane.ratchet !== "object" || Array.isArray(lane.ratchet))) {
+      errors.push(`Lane "${id}" ratchet must be a plain object when provided.`);
+    }
     if (lane.offload !== undefined && !OFFLOAD_MODE_SET.has(lane.offload)) {
       errors.push(`Lane "${id}" offload must be one of: ${OFFLOAD_MODES.join(", ")}.`);
     }
@@ -389,7 +392,7 @@ export function validateTopology({ sharedContracts = [], lanes = [], gates = [] 
       ...(normRegions.length ? { ownedRegions: normRegions } : {}),
       ...(ignoreUntrackedGlobs.length ? { ignoreUntrackedGlobs } : {}),
       ...(readOnlyMounts.length ? { readOnlyMounts } : {}),
-      ...(lane.ratchet && typeof lane.ratchet === "object" ? { ratchet: lane.ratchet } : {}),
+      ...(lane.ratchet && typeof lane.ratchet === "object" && !Array.isArray(lane.ratchet) ? { ratchet: lane.ratchet } : {}),
       verifyCmd,
       worker: lane.worker || null,
       verifier: lane.verifier || null,
@@ -491,13 +494,17 @@ export function validateTopology({ sharedContracts = [], lanes = [], gates = [] 
       errors.push(`Gate "${id}" offload must be one of: ${OFFLOAD_MODES.join(", ")}.`);
       continue;
     }
+    if (g.ratchet !== undefined && (!g.ratchet || typeof g.ratchet !== "object" || Array.isArray(g.ratchet))) {
+      errors.push(`Gate "${id}" ratchet must be a plain object when provided.`);
+      continue;
+    }
     normGates.push({
       id,
       title: String(g.title || id).trim(),
       cmd,
       offload: OFFLOAD_MODE_SET.has(g.offload) ? g.offload : "auto",
       required: g.required !== false,
-      ...(g.ratchet && typeof g.ratchet === "object" ? { ratchet: g.ratchet } : {}),
+      ...(g.ratchet && typeof g.ratchet === "object" && !Array.isArray(g.ratchet) ? { ratchet: g.ratchet } : {}),
     });
   }
 

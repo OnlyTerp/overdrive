@@ -390,6 +390,7 @@ export async function integrateMission(
     lockDir = undefined,
     aipcScript = undefined,
     devinBridge = undefined,
+    cleanupIntegrateWorktree = null,
   } = {},
 ) {
   const m = store.requireMission(missionId);
@@ -442,14 +443,17 @@ export async function integrateMission(
 
     const mergedLanes = [];
     const ratchetChecks = [];
+    const passedGateIdsForCommit = new Set();
     let seamMergeApplied = false;
     let gatesPassed = true;
     let integratedCommit = null;
     let fastForwarded = false;
     let ratchetResult = null;
     let failureError = null;
-    let cleanupInfo = { removed: false, worktreePath: integrateWt, junctionsUnmounted: [] };
+    let cleanupInfo = { removed: false, worktreePath: integrateWt, junctionsUnmounted: [], errors: [] };
     let createdWorktree = false;
+    const allMissionLaneIds = (m.lanes || []).map((l) => l.id);
+    const allMissionGates = Array.isArray(m.gates) ? m.gates : [];
 
     try {
       if (effectiveLanes.length === 0) {
@@ -589,9 +593,8 @@ export async function integrateMission(
         if (existsSync(integrateWt)) rmSync(integrateWt, { recursive: true, force: true });
         runGit(m.repoRoot, ["worktree", "prune"], { allowFail: true });
       }
-      runGit(m.repoRoot, ["worktree", "add", "--detach", integrateWt, m.freezeCommit]);
+      runGit(m.repoRoot, ["-c", "core.autocrlf=false", "worktree", "add", "--detach", integrateWt, m.freezeCommit]);
       createdWorktree = true;
-      runGit(integrateWt, ["config", "core.autocrlf", "false"], { allowFail: true });
 
       // 7. Merge each verified lane branch cleanly (--no-ff), using deterministic seam.mergeRegions on shared region conflicts.
       for (const lane of effectiveLanes) {
@@ -604,7 +607,7 @@ export async function integrateMission(
 
         const mergeRes = runGit(
           integrateWt,
-          ["-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", sha],
+          ["-c", "core.autocrlf=false", "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", sha],
           { allowFail: true },
         );
 
@@ -626,9 +629,11 @@ export async function integrateMission(
 
           for (const cf of conflicted) {
             writeFileSync(path.join(integrateWt, cf), seamMergedFiles.get(cf), "utf8");
-            runGit(integrateWt, ["add", "--", cf]);
+            runGit(integrateWt, ["-c", "core.autocrlf=false", "add", "--", cf]);
           }
           runGit(integrateWt, [
+            "-c",
+            "core.autocrlf=false",
             "-c",
             "user.name=Overdrive",
             "-c",
@@ -649,10 +654,12 @@ export async function integrateMission(
         const currentText = existsSync(full) ? readFileSync(full, "utf8") : "";
         if (currentText !== expectedText) {
           writeFileSync(full, expectedText, "utf8");
-          runGit(integrateWt, ["add", "--", filePath]);
+          runGit(integrateWt, ["-c", "core.autocrlf=false", "add", "--", filePath]);
           const staged = runGit(integrateWt, ["diff", "--cached", "--quiet"], { allowFail: true });
           if (staged.status !== 0) {
             runGit(integrateWt, [
+              "-c",
+              "core.autocrlf=false",
               "-c",
               "user.name=Overdrive",
               "-c",
@@ -665,12 +672,13 @@ export async function integrateMission(
         }
       }
 
-      // 8. Verify frozen contract SHA-256 hashes inside -integrate.
+      // 8. Verify frozen contract SHA-256 hashes inside -integrate and pin integratedCommit before gates/holdouts run.
       const contractAudit = auditContracts(m, integrateWt);
       const tampered = contractAudit.filter((c) => !c.intact);
       if (tampered.length > 0) {
         throw new Error(`CONTRACT_TAMPERED in -integrate: ${tampered.map((t) => t.path).join(", ")}`);
       }
+      integratedCommit = gitText(integrateWt, ["rev-parse", "HEAD"]).trim();
 
       // Mount read-only junctions if any lanes declare them, so gates/holdouts inside -integrate see them too.
       for (const lane of effectiveLanes) {
@@ -732,6 +740,8 @@ export async function integrateMission(
             if (!gateRatchet.ok) gateOk = false;
           }
 
+          const mergedSetNow = new Set(mergedLanes);
+          const isPartialLaneRun = !allMissionLaneIds.every((id) => mergedSetNow.has(id));
           const gateResultPayload = {
             exitCode: execRes.exitCode,
             durationMs: execRes.durationMs,
@@ -740,12 +750,19 @@ export async function integrateMission(
             stderrTail: execRes.stderrTail,
             ok: gateOk,
             cmd: gate.cmd,
+            verifiedCommit: integratedCommit,
+            commitSha: integratedCommit,
+            dryRun: !promoteToRepoRoot,
+            partial: isPartialLaneRun,
             ...(gateRatchet ? { ratchet: gateRatchet } : {}),
           };
           store.recordGateResult(m.id, gate.id, {
             status: gateOk ? "passed" : "failed",
             result: gateResultPayload,
           });
+          if (gateOk) {
+            passedGateIdsForCommit.add(gate.id);
+          }
 
           if (!gateOk && gate.required !== false) {
             gatesPassed = false;
@@ -848,16 +865,20 @@ export async function integrateMission(
         }
       }
 
-      integratedCommit = gitText(integrateWt, ["rev-parse", "HEAD"]).trim();
-
       // 11. Promote to repoRoot ONLY if 100% passed AND promoteToRepoRoot.
+      // Never trust stale SQLite gate records from older commits or pre-merge runs.
       if (promoteToRepoRoot) {
         const currentMissionState = store.getMission(m.id);
-        const gatesToVerify = currentMissionState?.gates || m.gates || [];
-        if ((!runGates || gateId) && gatesToVerify.some((g) => g.required !== false && g.status !== "passed")) {
+        const gatesToVerify = currentMissionState?.gates || allMissionGates;
+        const unverifiedRequiredGates = gatesToVerify.filter((g) => {
+          if (g.required === false) return false;
+          if (passedGateIdsForCommit.has(g.id)) return false;
+          return !(g.status === "passed" && g.lastRun?.ok === true && g.lastRun?.verifiedCommit === integratedCommit);
+        });
+        if (unverifiedRequiredGates.length > 0) {
           gatesPassed = false;
           throw new Error(
-            "UNVERIFIED_GATES: cannot promoteToRepoRoot while required gates have not passed.",
+            `UNVERIFIED_GATES: cannot promoteToRepoRoot because required gate(s) [${unverifiedRequiredGates.map((g) => g.id).join(", ")}] were not verified against integratedCommit ${integratedCommit.slice(0, 12)}.`,
           );
         }
         if (!runHoldouts && Object.keys(loadPrivateHoldout(m.id, null) || {}).length > 0) {
@@ -869,7 +890,7 @@ export async function integrateMission(
         if (curHead !== preIntegrateHead) {
           throw new Error(`REPO_HEAD_MOVED: repoRoot HEAD moved from ${preIntegrateHead} to ${curHead} during integration.`);
         }
-        const ff = runGit(m.repoRoot, ["merge", "--ff-only", integratedCommit], { allowFail: true });
+        const ff = runGit(m.repoRoot, ["-c", "core.autocrlf=false", "merge", "--ff-only", integratedCommit], { allowFail: true });
         if (ff.status !== 0) {
           throw new Error(`FF_ONLY_FAILED: ${(ff.stderr || ff.stdout || "").trim()}`);
         }
@@ -881,40 +902,110 @@ export async function integrateMission(
         ratchetResult = combineRatchetResults(ratchetChecks);
       }
     } finally {
-      if (createdWorktree && existsSync(integrateWt)) {
-        const unmounted = unmountAllJunctions(integrateWt);
-        const rmWt = runGit(m.repoRoot, ["worktree", "remove", "--force", integrateWt], { allowFail: true });
-        if (rmWt.status !== 0 && existsSync(integrateWt)) {
-          rmSync(integrateWt, { recursive: true, force: true });
+      if (createdWorktree) {
+        const cleanupErrors = [];
+        let unmounted = [];
+        try {
+          if (typeof cleanupIntegrateWorktree === "function") {
+            const customRes = await cleanupIntegrateWorktree({ repoRoot: m.repoRoot, integrateWt });
+            if (Array.isArray(customRes?.junctionsUnmounted)) unmounted = customRes.junctionsUnmounted;
+            if (Array.isArray(customRes?.errors)) cleanupErrors.push(...customRes.errors);
+          } else if (existsSync(integrateWt)) {
+            try {
+              unmounted = unmountAllJunctions(integrateWt);
+            } catch (err) {
+              cleanupErrors.push(`unmountAllJunctions: ${err?.message || err}`);
+            }
+            try {
+              const rmWt = runGit(m.repoRoot, ["worktree", "remove", "--force", integrateWt], { allowFail: true });
+              if (rmWt.status !== 0 && existsSync(integrateWt)) {
+                try {
+                  rmSync(integrateWt, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+                } catch (rmErr) {
+                  cleanupErrors.push(`rmSync: ${rmErr?.message || rmErr}`);
+                }
+              }
+            } catch (wtErr) {
+              cleanupErrors.push(`worktree remove: ${wtErr?.message || wtErr}`);
+            }
+            try {
+              runGit(m.repoRoot, ["worktree", "prune"], { allowFail: true });
+            } catch (pruneErr) {
+              cleanupErrors.push(`worktree prune: ${pruneErr?.message || pruneErr}`);
+            }
+          }
+        } catch (teardownErr) {
+          // Never allow teardown errors to mask primary integration failureError.
+          cleanupErrors.push(`teardown: ${teardownErr?.message || teardownErr}`);
         }
-        runGit(m.repoRoot, ["worktree", "prune"], { allowFail: true });
+        let stillExists = false;
+        try {
+          stillExists = existsSync(integrateWt);
+        } catch {
+          stillExists = true;
+        }
         cleanupInfo = {
-          removed: !existsSync(integrateWt),
+          removed: !stillExists,
           worktreePath: integrateWt,
           junctionsUnmounted: unmounted,
+          ...(cleanupErrors.length > 0 ? { errors: cleanupErrors, error: cleanupErrors.join("; ") } : { errors: [] }),
         };
       }
     }
 
     const ok = failureError === null;
+    const mergedLaneSet = new Set(mergedLanes);
+    const mergedAllMissionLanes =
+      allMissionLaneIds.length > 0 && allMissionLaneIds.every((id) => mergedLaneSet.has(id));
+    const currentGatesAfter = store.getMission(m.id)?.gates || allMissionGates;
+    const allRequiredGatesVerifiedForCommit = currentGatesAfter.every((g) => {
+      if (g.required === false) return true;
+      if (passedGateIdsForCommit.has(g.id)) return true;
+      return Boolean(
+        integratedCommit &&
+          g.status === "passed" &&
+          g.lastRun?.ok === true &&
+          g.lastRun?.verifiedCommit === integratedCommit,
+      );
+    });
+    const hasConfiguredPrivateHoldouts = Object.keys(loadPrivateHoldout(m.id, null) || {}).length > 0;
+    const holdoutsVerified = runHoldouts || !hasConfiguredPrivateHoldouts;
+    const canCompleteMission = Boolean(
+      ok &&
+        promoteToRepoRoot &&
+        fastForwarded &&
+        mergedAllMissionLanes &&
+        allRequiredGatesVerifiedForCommit &&
+        holdoutsVerified,
+    );
+
     let laneWorktreesCleaned = null;
+    let laneWorktreesCleanupSkippedReason = null;
     if (ok) {
       store.recordEvent(m.id, "coordinator", "integration_verified", {
         preIntegrateHead,
         integratedCommit,
         fastForwarded,
         mergedLanes,
+        partial: !mergedAllMissionLanes,
+        dryRun: !promoteToRepoRoot,
         seamMergeApplied,
         gatesPassed,
         ratchetOk: ratchetResult ? ratchetResult.ok : null,
       });
-      const refreshed = store.getMission(m.id);
-      const allReqGatesPassed = !refreshed?.gates?.length || refreshed.gates.every((g) => !g.required || g.status === "passed");
-      if (allReqGatesPassed) {
+      if (canCompleteMission) {
         store.setMissionState(m.id, "completed", { integratedCommit, fastForwarded });
       }
       if (shouldCleanupLanes) {
-        laneWorktreesCleaned = cleanupWorktrees(store, m.id);
+        if (canCompleteMission) {
+          laneWorktreesCleaned = cleanupWorktrees(store, m.id);
+        } else {
+          laneWorktreesCleanupSkippedReason = !promoteToRepoRoot || !fastForwarded
+            ? "dry_run_not_promoted"
+            : !mergedAllMissionLanes
+              ? "partial_lane_integration"
+              : "mission_not_complete";
+        }
       }
     } else {
       store.recordEvent(m.id, "coordinator", "integration_failed", {
@@ -925,6 +1016,7 @@ export async function integrateMission(
         seamMergeApplied,
         gatesPassed,
         error: failureError,
+        ...(cleanupInfo.error ? { cleanupError: cleanupInfo.error } : {}),
       });
     }
 
@@ -936,11 +1028,15 @@ export async function integrateMission(
       integratedCommit: ok ? integratedCommit : null,
       fastForwarded,
       mergedLanes,
+      partial: !mergedAllMissionLanes,
+      dryRun: !promoteToRepoRoot,
+      missionCompleted: canCompleteMission,
       seamMergeApplied,
       gatesPassed,
       ratchetResult,
       cleanup: cleanupInfo,
       ...(laneWorktreesCleaned ? { laneWorktreesCleaned } : {}),
+      ...(laneWorktreesCleanupSkippedReason ? { laneWorktreesCleanupSkippedReason } : {}),
       ...(failureError ? { error: failureError, violation: failureError } : {}),
     };
   });

@@ -42,6 +42,50 @@ function toNowMs(now) {
   return Date.now();
 }
 
+const MAX_DATE_MS = 8.64e15;
+const NUMERIC_EPOCH_RE = /^\d+(?:\.\d+)?$/;
+
+/**
+ * Normalize a team_cli brief timestamp (Unix seconds, Unix milliseconds, Date, or ISO-8601 with TZ)
+ * and evaluate its freshness against `nowMs` without ever corrupting ms epochs into future dates.
+ */
+export function parseBriefTimestamp(rawAsOf, nowMs = Date.now(), { maxAgeSeconds = 86400 } = {}) {
+  if (rawAsOf === null || rawAsOf === undefined || rawAsOf === "") {
+    return { valid: false, fresh: false, reason: "brief_timestamp_missing", ms: null, iso: null, ageSeconds: null };
+  }
+  let ms = null;
+  if (rawAsOf instanceof Date) {
+    const t = rawAsOf.getTime();
+    if (Number.isFinite(t)) ms = t;
+  } else if (typeof rawAsOf === "number") {
+    if (Number.isFinite(rawAsOf) && rawAsOf > 0) {
+      ms = rawAsOf >= 1e11 ? rawAsOf : rawAsOf * 1000;
+    }
+  } else if (typeof rawAsOf === "string") {
+    const trimmed = rawAsOf.trim();
+    if (NUMERIC_EPOCH_RE.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        ms = num >= 1e11 ? num : num * 1000;
+      }
+    } else {
+      ms = parseIsoWithTz(trimmed);
+    }
+  }
+  if (ms === null || !Number.isFinite(ms) || ms <= 0 || Math.abs(ms) > MAX_DATE_MS) {
+    return { valid: false, fresh: false, reason: "brief_timestamp_invalid", ms: null, iso: null, ageSeconds: null };
+  }
+  const isoStr = new Date(ms).toISOString();
+  const ageSeconds = (nowMs - ms) / 1000;
+  if (ageSeconds < -300) {
+    return { valid: true, fresh: false, reason: "brief_observation_in_future", ms, iso: isoStr, ageSeconds };
+  }
+  if (ageSeconds > maxAgeSeconds) {
+    return { valid: true, fresh: false, reason: "brief_observation_stale", ms, iso: isoStr, ageSeconds };
+  }
+  return { valid: true, fresh: true, reason: null, ms, iso: isoStr, ageSeconds };
+}
+
 /**
  * Read the local assistant team brief (`team_cli.py brief`) in read-only mode.
  * Returns `{ available: false, reason }` cleanly if unavailable, never throwing.
@@ -98,10 +142,12 @@ export function readTeamBrief({
       ? parsed.members
       : team.map((m) => ({ id: m.id, name: m.name, wake: m.can_be_woken ? "webhook" : "poll" }));
 
+    const parsedTs = parseBriefTimestamp(parsed.as_of ?? null);
     return {
       available: true,
       untrusted: true,
       asOf: parsed.as_of ?? null,
+      asOfIso: parsedTs.iso,
       filteredSince: sinceNum,
       members,
       team,
@@ -220,6 +266,11 @@ export function evaluateAccountPool(poolObj, { now = new Date(), maxAgeSeconds =
       provider: acct?.provider || null,
       plan: acct?.plan || null,
       id: acct?.id || null,
+      ...(acct?.account ? { account: acct.account } : {}),
+      ...(acct?.email ? { email: acct.email } : {}),
+      ...(acct?.label ? { label: acct.label } : {}),
+      ...(acct?.profile ? { profile: acct.profile } : {}),
+      ...(acct?.route ? { route: acct.route } : {}),
       fallbackModel: acct?.fallback_model || null,
       role: acct?.role || null,
       ...res,
@@ -339,38 +390,134 @@ function findMatchingPoolEntries(assistantId, evaluatedPool) {
   return out;
 }
 
-function briefUsageExceedsCap(assistantId, teamBrief, maxUsagePct) {
-  const windows = teamBrief?.usage?.windows || teamBrief?.raw?.resources?.usage?.windows;
-  if (!Array.isArray(windows)) return false;
-  const providers = new Set(ASSISTANT_USAGE_PROVIDERS[assistantId] || [assistantId]);
-  for (const row of windows) {
-    const prov = Array.isArray(row) ? row[0] : row?.provider;
-    const used = Array.isArray(row) ? row[2] : row?.used;
-    const baseProv = String(prov || "").split("@", 1)[0].toLowerCase();
-    if (providers.has(baseProv) && typeof used === "number" && Number.isFinite(used)) {
-      const pct = used <= 1 ? used * 100 : used;
-      if (pct >= maxUsagePct) return true;
+function parseUsageWindowRow(row) {
+  if (!row || typeof row !== "object") return null;
+  const rawProv = Array.isArray(row) ? row[0] : row.provider;
+  const rawUsed = Array.isArray(row) ? row[2] : (row.used ?? row.used_percent ?? row.usedPercent);
+  if (typeof rawUsed !== "number" || !Number.isFinite(rawUsed) || rawUsed < 0) return null;
+  const provStr = String(rawProv || "").trim();
+  if (!provStr) return null;
+  const atIdx = provStr.indexOf("@");
+  const baseProvider = (atIdx >= 0 ? provStr.slice(0, atIdx) : provStr).trim().toLowerCase();
+  const qualifierFromProv = atIdx >= 0 ? provStr.slice(atIdx + 1).trim().toLowerCase() : null;
+  const explicitAccount = Array.isArray(row)
+    ? (typeof row[3] === "string" && row[3].trim() ? row[3].trim().toLowerCase() : null)
+    : (row.account || row.account_id || row.accountId || row.email || row.label || row.profile || row.route || null);
+  const accountKey = qualifierFromProv || (explicitAccount ? String(explicitAccount).trim().toLowerCase() : null);
+  const pct = rawUsed <= 1 ? rawUsed * 100 : rawUsed;
+  return { baseProvider, accountKey, pct };
+}
+
+function collectAccountIdentifiers(accountId, entry = null, assistantId = null) {
+  const ids = new Set();
+  const add = (val) => {
+    if (typeof val !== "string") return;
+    const norm = val.trim().toLowerCase();
+    if (norm) ids.add(norm);
+  };
+  add(accountId);
+  add(assistantId);
+  if (assistantId && Array.isArray(ASSISTANT_ACCOUNT_KEYS[assistantId])) {
+    for (const a of ASSISTANT_ACCOUNT_KEYS[assistantId]) add(a);
+  }
+  if (entry && typeof entry === "object") {
+    add(entry.accountId);
+    add(entry.id);
+    add(entry.account);
+    add(entry.email);
+    add(entry.label);
+    add(entry.name);
+    add(entry.handle);
+    add(entry.profile);
+    add(entry.route);
+  }
+  // If accountId matches any known assistant alias group, include its sibling aliases (e.g. dot <-> chatgpt_500).
+  const lowerId = typeof accountId === "string" ? accountId.trim().toLowerCase() : "";
+  if (lowerId) {
+    for (const [asstKey, aliases] of Object.entries(ASSISTANT_ACCOUNT_KEYS)) {
+      if (asstKey === lowerId || aliases.includes(lowerId)) {
+        add(asstKey);
+        for (const a of aliases) add(a);
+      }
     }
   }
-  return false;
+  return ids;
 }
 
 /**
- * Select the best eligible assistant for a role while enforcing account_pool freshness
+ * Resolve the rolling window usage percentage for a specific account/assistant from team_cli brief windows.
+ * Uses exact per-account rows when present, falls back to unscoped provider rows only when no exact row
+ * exists, and NEVER poisons an account with a sibling account's scoped usage row.
+ */
+function resolveBriefUsageForTarget(windows, providerAliases, accountIds) {
+  if (!Array.isArray(windows) || windows.length === 0) {
+    return { matched: false, scope: "none", pct: null };
+  }
+  const aliasSet = new Set((providerAliases || []).map((p) => String(p).toLowerCase()));
+  const exactPcts = [];
+  const unscopedPcts = [];
+  let sawOtherAccount = false;
+
+  for (const rawRow of windows) {
+    const parsed = parseUsageWindowRow(rawRow);
+    if (!parsed) continue;
+    if (!aliasSet.has(parsed.baseProvider)) continue;
+    if (parsed.accountKey !== null) {
+      if (accountIds.has(parsed.accountKey)) {
+        exactPcts.push(parsed.pct);
+      } else {
+        sawOtherAccount = true;
+      }
+    } else {
+      unscopedPcts.push(parsed.pct);
+    }
+  }
+
+  if (exactPcts.length > 0) {
+    return { matched: true, scope: "account", pct: Math.max(...exactPcts) };
+  }
+  if (unscopedPcts.length > 0) {
+    return { matched: true, scope: "provider_unscoped", pct: Math.max(...unscopedPcts) };
+  }
+  return { matched: false, scope: sawOtherAccount ? "other_account_only" : "none", pct: null };
+}
+
+function briefUsageExceedsCap(assistantId, teamBrief, maxUsagePct, accountEntry = null) {
+  const windows = teamBrief?.usage?.windows || teamBrief?.raw?.resources?.usage?.windows;
+  if (!Array.isArray(windows) || windows.length === 0) return false;
+  const providers = ASSISTANT_USAGE_PROVIDERS[assistantId] || [assistantId];
+  const accountIds = collectAccountIdentifiers(accountEntry?.accountId || assistantId, accountEntry, assistantId);
+  const res = resolveBriefUsageForTarget(windows, providers, accountIds);
+  return res.matched && res.pct >= maxUsagePct;
+}
+
+/**
+ * Select the best eligible assistant for a role while enforcing account_pool freshness,
+ * brief timestamp freshness (seconds or milliseconds epoch / ISO), per-account rolling usage caps,
  * and never assuming an unconnected assistant is verified.
  */
 export function selectAssistantForRole(
   role = "research",
-  { pool = null, teamBrief = null, maxAgeSeconds = 86400, maxUsagePct = 80 } = {},
+  { pool = null, teamBrief = null, now = undefined, maxAgeSeconds = 86400, maxUsagePct = 80 } = {},
 ) {
   const normPool =
     pool === null || pool === undefined
       ? null
       : pool.summary && pool.accounts && (pool.eligibleIds || pool.available === false)
         ? pool
-        : evaluateAccountPool(pool, { maxAgeSeconds, maxUsagePct });
+        : evaluateAccountPool(pool, { ...(now !== undefined ? { now } : {}), maxAgeSeconds, maxUsagePct });
+
+  const nowMs =
+    now !== undefined
+      ? toNowMs(now)
+      : (parseIsoWithTz(normPool?.checkedAt) ?? Date.now());
 
   const briefAvailable = Boolean(teamBrief && teamBrief.available !== false);
+  const briefTs = briefAvailable
+    ? parseBriefTimestamp(teamBrief.asOf, nowMs, { maxAgeSeconds })
+    : { valid: false, fresh: false, reason: "brief_unavailable", ms: null, iso: null, ageSeconds: null };
+  const briefFresh = briefAvailable && briefTs.fresh;
+
   const briefMemberIds = new Set(
     briefAvailable
       ? [
@@ -388,6 +535,7 @@ export function selectAssistantForRole(
   for (const assistantId of order) {
     const poolEntries = normPool ? findMatchingPoolEntries(assistantId, normPool) : [];
     const inBrief = briefMemberIds.has(assistantId);
+    const verifiedInBrief = inBrief && briefFresh;
 
     if (normPool && !normPool.available && !inBrief) {
       evaluated.push({ assistant: assistantId, eligible: false, verified: false, reason: normPool.reason || "pool_unavailable" });
@@ -395,37 +543,45 @@ export function selectAssistantForRole(
     }
 
     if (poolEntries.length > 0) {
-      const eligibleEntry = poolEntries.find((e) => e.eligible);
-      if (!eligibleEntry) {
+      const eligiblePoolEntries = poolEntries.filter((e) => e.eligible);
+      if (eligiblePoolEntries.length === 0) {
         evaluated.push({
           assistant: assistantId,
           eligible: false,
-          verified: inBrief,
+          verified: verifiedInBrief,
           reason: poolEntries[0]?.reason || "pool_ineligible",
         });
         continue;
       }
-      if (briefAvailable && briefUsageExceedsCap(assistantId, teamBrief, maxUsagePct)) {
-        evaluated.push({ assistant: assistantId, eligible: false, verified: inBrief, reason: "brief_window_usage_high" });
+      const unblockedEntry = briefFresh
+        ? eligiblePoolEntries.find((e) => !briefUsageExceedsCap(assistantId, teamBrief, maxUsagePct, e))
+        : eligiblePoolEntries[0];
+      if (!unblockedEntry) {
+        evaluated.push({
+          assistant: assistantId,
+          eligible: false,
+          verified: verifiedInBrief,
+          reason: "brief_window_usage_high",
+        });
         continue;
       }
       const candidate = {
         assistant: assistantId,
         eligible: true,
-        verified: inBrief,
-        source: inBrief ? "account_pool+team_brief" : "account_pool",
-        accountId: eligibleEntry.accountId,
-        observedAt: eligibleEntry.observedAt,
-        quotaRemaining: eligibleEntry.quotaRemaining,
-        usedPercent: eligibleEntry.usedPercent,
-        reason: eligibleEntry.reason,
+        verified: verifiedInBrief,
+        source: verifiedInBrief ? "account_pool+team_brief" : "account_pool",
+        accountId: unblockedEntry.accountId,
+        observedAt: unblockedEntry.observedAt,
+        quotaRemaining: unblockedEntry.quotaRemaining,
+        usedPercent: unblockedEntry.usedPercent,
+        reason: unblockedEntry.reason,
       };
       evaluated.push(candidate);
       return {
         role,
         selected: assistantId,
         assistant: assistantId,
-        verified: inBrief,
+        verified: verifiedInBrief,
         noRoute: false,
         ...candidate,
         evaluated,
@@ -433,19 +589,19 @@ export function selectAssistantForRole(
     }
 
     if (inBrief) {
-      if (briefUsageExceedsCap(assistantId, teamBrief, maxUsagePct)) {
-        evaluated.push({ assistant: assistantId, eligible: false, verified: true, reason: "brief_window_usage_high" });
+      if (!briefFresh) {
+        evaluated.push({
+          assistant: assistantId,
+          eligible: false,
+          verified: false,
+          reason: briefTs.reason || "brief_observation_stale",
+          ...(briefTs.iso ? { observedAt: briefTs.iso } : {}),
+          ...(briefTs.ageSeconds !== null ? { ageSeconds: briefTs.ageSeconds } : {}),
+        });
         continue;
       }
-      // If pool explicitly contains accounts and has zero fresh entries anywhere, do not bypass stale pool unless brief has fresh asOf.
-      const poolAllStale =
-        normPool &&
-        normPool.available &&
-        normPool.summary.total > 0 &&
-        normPool.summary.eligible === 0 &&
-        normPool.ineligibleIds.every((id) => normPool.accounts[id]?.reason === "observation_stale");
-      if (poolAllStale && !teamBrief?.asOf) {
-        evaluated.push({ assistant: assistantId, eligible: false, verified: true, reason: "pool_all_stale" });
+      if (briefUsageExceedsCap(assistantId, teamBrief, maxUsagePct)) {
+        evaluated.push({ assistant: assistantId, eligible: false, verified: true, reason: "brief_window_usage_high" });
         continue;
       }
       const candidate = {
@@ -453,7 +609,7 @@ export function selectAssistantForRole(
         eligible: true,
         verified: true,
         source: "team_brief",
-        observedAt: teamBrief.asOf ? new Date(Number(teamBrief.asOf) * 1000).toISOString() : null,
+        observedAt: briefTs.iso,
         reason: "connected_in_team_brief",
       };
       evaluated.push(candidate);
@@ -564,24 +720,26 @@ function recomputePoolSummary(evaluatedPool, accountsMap) {
 }
 
 /**
- * Overlay fresh numeric usage windows reported by `team_cli.py brief` onto stale
- * `account_pool.json` entries without ever overriding explicit denials (402/403/retired/0-quota)
+ * Overlay fresh numeric usage windows reported by `team_cli.py brief` onto BOTH fresh and stale
+ * `account_pool.json` entries (per-account so one saturated account never poisons healthy siblings),
+ * enforcing the 80% rolling cap without ever overriding explicit denials (402/403/retired/0-quota)
  * or inventing timestamps when brief usage is "unmeasured".
  */
-export function mergeTeamBriefIntoPool(evaluatedPool, teamBrief, { now = new Date(), maxAgeSeconds = 86400, maxUsagePct = 80 } = {}) {
+export function mergeTeamBriefIntoPool(evaluatedPool, teamBrief, { now = undefined, maxAgeSeconds = 86400, maxUsagePct = 80 } = {}) {
   if (!evaluatedPool || typeof evaluatedPool !== "object" || !evaluatedPool.accounts) return evaluatedPool;
   if (!teamBrief || teamBrief.available === false) return evaluatedPool;
   const windows = teamBrief.usage?.windows || teamBrief.raw?.resources?.usage?.windows;
   if (!Array.isArray(windows) || windows.length === 0) return evaluatedPool;
 
-  const rawAsOf = Number(teamBrief.asOf);
-  if (!Number.isFinite(rawAsOf) || rawAsOf <= 0) return evaluatedPool;
-  const briefMs = rawAsOf > 1e12 ? rawAsOf : rawAsOf * 1000;
-  const nowMs = toNowMs(now);
-  const ageSeconds = (nowMs - briefMs) / 1000;
-  if (ageSeconds < -300 || ageSeconds > maxAgeSeconds) return evaluatedPool;
+  const nowMs =
+    now !== undefined
+      ? toNowMs(now)
+      : (parseIsoWithTz(evaluatedPool.checkedAt) ?? Date.now());
+  const briefTs = parseBriefTimestamp(teamBrief.asOf, nowMs, { maxAgeSeconds });
+  if (!briefTs.fresh) return evaluatedPool;
 
-  const briefIso = new Date(briefMs).toISOString();
+  const briefIso = briefTs.iso;
+  const ageSeconds = briefTs.ageSeconds;
   const nextAccounts = { ...evaluatedPool.accounts };
   let updatedCount = 0;
 
@@ -592,40 +750,78 @@ export function mergeTeamBriefIntoPool(evaluatedPool, teamBrief, { now = new Dat
       EXPLICIT_DENY_RE.test(statusStr) ||
       (typeof entry.quotaRemaining === "number" && entry.quotaRemaining <= 0) ||
       entry.reason === "quota_exhausted" ||
+      entry.reason === "quota_unknown" ||
       String(entry.reason || "").startsWith("unavailable:");
     if (explicitlyDenied) continue;
-    if (entry.reason !== "observation_stale" && entry.reason !== "observation_missing") continue;
 
     const prov = String(entry.provider || "").toLowerCase();
-    const aliases = BRIEF_USAGE_PROVIDERS[prov] || [prov];
-    const matchingRows = windows.filter((row) => {
-      const rp = Array.isArray(row) ? row[0] : row?.provider;
-      const baseProv = String(rp || "").split("@", 1)[0].toLowerCase();
-      return aliases.includes(baseProv);
-    });
-    if (matchingRows.length === 0) continue;
+    const aliases = BRIEF_USAGE_PROVIDERS[prov] || (prov ? [prov] : [String(id).toLowerCase()]);
+    const accountIds = collectAccountIdentifiers(id, entry);
+    const usageMatch = resolveBriefUsageForTarget(windows, aliases, accountIds);
+    if (!usageMatch.matched || usageMatch.pct === null) continue;
 
-    let bestPct = null;
-    for (const row of matchingRows) {
-      const used = Array.isArray(row) ? row[2] : row?.used;
-      if (typeof used === "number" && Number.isFinite(used)) {
-        const pct = used <= 1 ? used * 100 : used;
-        bestPct = bestPct === null ? pct : Math.max(bestPct, pct);
-      }
+    const bestPct = usageMatch.pct;
+    const roundedPct = Math.round(bestPct * 10) / 10;
+    const isStaleOrMissing = entry.reason === "observation_stale" || entry.reason === "observation_missing";
+    const entryObservedMs = parseIsoWithTz(entry.observedAt);
+    const briefIsNewer = entryObservedMs === null || briefTs.ms > entryObservedMs;
+    const briefAtLeastAsFresh = entryObservedMs === null || briefTs.ms >= entryObservedMs;
+
+    if (isStaleOrMissing) {
+      const ok = bestPct < maxUsagePct;
+      nextAccounts[id] = {
+        ...entry,
+        usedPercent: roundedPct,
+        observedAt: briefIso,
+        ageSeconds,
+        eligible: ok,
+        reason: ok ? "available_from_team_brief_window" : "window_usage_high",
+        source: "team_brief_usage_window",
+        usageScope: usageMatch.scope,
+      };
+      updatedCount += 1;
+      continue;
     }
-    if (bestPct === null) continue;
 
-    const ok = bestPct < maxUsagePct;
-    nextAccounts[id] = {
-      ...entry,
-      usedPercent: Math.round(bestPct * 10) / 10,
-      observedAt: briefIso,
-      ageSeconds,
-      eligible: ok,
-      reason: ok ? "available_from_team_brief_window" : "window_usage_high",
-      source: "team_brief_usage_window",
-    };
-    updatedCount += 1;
+    // Fresh pool entry: ALWAYS enforce live rolling usage cap (>= maxUsagePct), and refresh usage when brief is newer.
+    if (bestPct >= maxUsagePct) {
+      nextAccounts[id] = {
+        ...entry,
+        usedPercent: roundedPct,
+        observedAt: briefAtLeastAsFresh ? briefIso : entry.observedAt,
+        ageSeconds: briefAtLeastAsFresh ? ageSeconds : entry.ageSeconds,
+        eligible: false,
+        reason: "brief_window_usage_high",
+        source: "team_brief_usage_window",
+        usageScope: usageMatch.scope,
+      };
+      updatedCount += 1;
+    } else if (entry.reason === "window_usage_high" || entry.reason === "brief_window_usage_high") {
+      // Only clear a high-usage block if the live brief timestamp is strictly newer than the pool snapshot.
+      if (briefIsNewer) {
+        nextAccounts[id] = {
+          ...entry,
+          usedPercent: roundedPct,
+          observedAt: briefIso,
+          ageSeconds,
+          eligible: true,
+          reason: "available_from_team_brief_window",
+          source: "team_brief_usage_window",
+          usageScope: usageMatch.scope,
+        };
+        updatedCount += 1;
+      }
+    } else if (entry.eligible && briefAtLeastAsFresh) {
+      nextAccounts[id] = {
+        ...entry,
+        usedPercent: roundedPct,
+        observedAt: briefIso,
+        ageSeconds,
+        source: "account_pool+team_brief",
+        usageScope: usageMatch.scope,
+      };
+      updatedCount += 1;
+    }
   }
 
   if (updatedCount === 0) return evaluatedPool;
