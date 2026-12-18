@@ -40,9 +40,12 @@ function applyAttrs(node, attrs, isSvg) {
       node.textContent = String(v);
     } else if (v === true) {
       node.setAttribute(k, "");
-      if (k === "disabled" || k === "hidden") node[k] = true;
+      if (k === "disabled" || k === "hidden" || k === "selected" || k === "readOnly" || k === "readonly") {
+        node[k === "readonly" ? "readOnly" : k] = true;
+      }
     } else {
       node.setAttribute(k, String(v));
+      if (k === "value") node.value = String(v);
     }
   }
 }

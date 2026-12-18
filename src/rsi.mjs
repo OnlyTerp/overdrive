@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runRsiBenchmark } from "../checks/rsi-benchmark.mjs";
@@ -396,6 +396,7 @@ function inspectGitBranchDiff(repoRoot, baseCommit, targetCommit) {
     entries,
     touchedPaths: Array.from(new Set(touchedPaths)),
     protectedViolations: Array.from(new Set(protectedViolations)),
+    patchText,
     diffSha256: sha256Hex(patchText),
     diffExcerpt: redactPrivateSignals(patchText).slice(0, MAX_AUDIT_DIFF_PROMPT_BYTES),
   };
@@ -433,16 +434,122 @@ function resolveGitRefCommitStrict(repoRoot, ref) {
   return sha;
 }
 
-function captureCandidateGitState(worktreeRoot, targetBranch = null) {
+function resolveGitRefCommitOptional(repoRoot, ref) {
+  if (!repoRoot || !ref || !existsSync(repoRoot)) return null;
+  const r = spawnSync("git", ["-C", repoRoot, "rev-parse", "--verify", `${ref}^{commit}`], {
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+  });
+  const sha = (r.stdout || "").trim();
+  return r.status === 0 && FULL_HEX_SHA_RE.test(sha) ? sha : null;
+}
+
+function resolveBranchBaseCommit(worktreeRoot, headSha, targetCommit, { repoRoot = null, baseRef = null } = {}) {
+  const distinct = (sha) => (sha && FULL_HEX_SHA_RE.test(sha) && sha.toLowerCase() !== targetCommit.toLowerCase() ? sha : null);
+
+  if (baseRef) {
+    const fromWt = distinct(resolveGitRefCommitOptional(worktreeRoot, baseRef));
+    if (fromWt) return fromWt;
+    if (repoRoot) {
+      const fromRepo = distinct(resolveGitRefCommitOptional(repoRoot, baseRef));
+      if (fromRepo) return fromRepo;
+    }
+  }
+
+  if (headSha.toLowerCase() !== targetCommit.toLowerCase()) {
+    return headSha;
+  }
+
+  // headSha === targetCommit: resolve true base commit in order:
+  // explicit baseRef (checked above) -> explicit repoRoot HEAD -> linked-worktree main repo HEAD -> merge-base
+  if (repoRoot && path.resolve(repoRoot) !== path.resolve(worktreeRoot)) {
+    const fromRepoHead = distinct(resolveGitRefCommitOptional(repoRoot, "HEAD"));
+    if (fromRepoHead) return fromRepoHead;
+  }
+
+  const commonRes = spawnSync("git", ["-C", worktreeRoot, "rev-parse", "--git-common-dir"], {
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+  });
+  const gitDirRes = spawnSync("git", ["-C", worktreeRoot, "rev-parse", "--git-dir"], {
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+  });
+  if (commonRes.status === 0 && gitDirRes.status === 0) {
+    const commonRaw = (commonRes.stdout || "").trim();
+    const gitDirRaw = (gitDirRes.stdout || "").trim();
+    if (commonRaw && gitDirRaw) {
+      const resolvedCommon = path.resolve(worktreeRoot, commonRaw);
+      const resolvedGitDir = path.resolve(worktreeRoot, gitDirRaw);
+      if (resolvedCommon !== resolvedGitDir) {
+        if (path.basename(resolvedCommon).toLowerCase() === ".git") {
+          const mainRoot = path.dirname(resolvedCommon);
+          const fromMain = distinct(resolveGitRefCommitOptional(mainRoot, "HEAD"));
+          if (fromMain) return fromMain;
+        }
+        const directRes = spawnSync("git", ["--git-dir", resolvedCommon, "rev-parse", "--verify", "HEAD^{commit}"], {
+          shell: false,
+          windowsHide: true,
+          encoding: "utf8",
+        });
+        const directSha = (directRes.stdout || "").trim();
+        const fromDirect = distinct(directRes.status === 0 ? directSha : null);
+        if (fromDirect) return fromDirect;
+      }
+    }
+  }
+
+  for (const candRef of ["refs/heads/main", "refs/heads/master", "@{upstream}"]) {
+    const mbRes = spawnSync("git", ["-C", worktreeRoot, "merge-base", candRef, targetCommit], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+    });
+    const mbSha = (mbRes.stdout || "").trim();
+    const fromMb = distinct(mbRes.status === 0 ? mbSha : null);
+    if (fromMb) return fromMb;
+  }
+
+  return null;
+}
+
+function inspectWorktreeSymlinkTarget(worktreeRoot, relPath, protectedViolations) {
+  const normRel = normalizeRelPath(relPath);
+  if (!normRel) return;
+  try {
+    const absPath = path.resolve(worktreeRoot, normRel);
+    const lst = lstatSync(absPath);
+    if (!lst.isSymbolicLink()) return;
+    const targetRaw = String(readlinkSync(absPath, "utf8") || "").trim();
+    if (!targetRaw) return;
+    const targetSlash = targetRaw.replaceAll("\\", "/");
+    const resolvedRel = path.isAbsolute(targetRaw)
+      ? path.relative(worktreeRoot, targetRaw).replaceAll("\\", "/")
+      : path.posix.normalize(path.posix.join(path.posix.dirname(normRel), targetSlash));
+    if (isUnsafeOrProtectedPath(targetSlash) || isUnsafeOrProtectedPath(resolvedRel)) {
+      protectedViolations.push(`${normRel} -> symlink(${targetRaw})`);
+    }
+  } catch {
+    // Missing or deleted worktree path; ignore ENOENT.
+  }
+}
+
+export function captureCandidateGitState(worktreeRoot, targetBranch = null, { repoRoot = null, baseRef = null } = {}) {
   if (!worktreeRoot || !existsSync(path.join(worktreeRoot, ".git"))) {
     return {
       isGitRepo: false,
       freshGitVerifiedClean: false,
       commitSha: null,
+      baseCommit: null,
       diffSha256: sha256Hex(""),
       diffExcerpt: "",
       gitTouched: [],
       protectedViolations: [],
+      inspectedBranchDiff: false,
+      inspectedWorktree: false,
     };
   }
   let headSha;
@@ -453,44 +560,23 @@ function captureCandidateGitState(worktreeRoot, targetBranch = null) {
       isGitRepo: false,
       freshGitVerifiedClean: false,
       commitSha: null,
+      baseCommit: null,
       diffSha256: sha256Hex(""),
       diffExcerpt: "",
       gitTouched: [],
       protectedViolations: [],
+      inspectedBranchDiff: false,
+      inspectedWorktree: false,
     };
   }
 
   const touched = [];
   const protectedViolations = [];
-  const diffChunks = [];
   let commitSha = headSha;
+  let baseCommit = null;
   let inspectedBranchDiff = false;
-
-  if (targetBranch) {
-    const refCheck = spawnSync("git", ["-C", worktreeRoot, "show-ref", "--verify", "--quiet", `refs/heads/${targetBranch}`], {
-      shell: false,
-      windowsHide: true,
-    });
-    if (refCheck.status === 0) {
-      const targetCommit = resolveGitRefCommitStrict(worktreeRoot, `refs/heads/${targetBranch}`);
-      commitSha = targetCommit;
-      const brDiff = inspectGitBranchDiff(worktreeRoot, headSha, targetCommit);
-      inspectedBranchDiff = true;
-      touched.push(...brDiff.touchedPaths);
-      protectedViolations.push(...brDiff.protectedViolations);
-      if (brDiff.diffExcerpt) diffChunks.push(brDiff.diffExcerpt);
-      return {
-        isGitRepo: true,
-        freshGitVerifiedClean: protectedViolations.length === 0,
-        commitSha,
-        diffSha256: brDiff.diffSha256,
-        diffExcerpt: brDiff.diffExcerpt,
-        gitTouched: Array.from(new Set(touched)),
-        protectedViolations: Array.from(new Set(protectedViolations)),
-        inspectedBranchDiff,
-      };
-    }
-  }
+  let inspectedWorktree = false;
+  let brDiff = null;
 
   const isIsolatedWorktree = path.resolve(worktreeRoot) !== path.resolve(DEFAULT_REPO_ROOT);
   const brRes = spawnSync("git", ["-C", worktreeRoot, "branch", "--show-current"], {
@@ -501,15 +587,55 @@ function captureCandidateGitState(worktreeRoot, targetBranch = null) {
   const currentBranch = brRes.status === 0 ? (brRes.stdout || "").trim() : "";
   const isCandidateBranch = Boolean(targetBranch && currentBranch === targetBranch);
 
-  if (isIsolatedWorktree || isCandidateBranch) {
+  if (targetBranch) {
+    const refCheck = spawnSync("git", ["-C", worktreeRoot, "show-ref", "--verify", "--quiet", `refs/heads/${targetBranch}`], {
+      shell: false,
+      windowsHide: true,
+    });
+    if (refCheck.status === 0) {
+      const targetCommit = resolveGitRefCommitStrict(worktreeRoot, `refs/heads/${targetBranch}`);
+      commitSha = targetCommit;
+      baseCommit = resolveBranchBaseCommit(worktreeRoot, headSha, targetCommit, { repoRoot, baseRef });
+      if (baseCommit) {
+        brDiff = inspectGitBranchDiff(worktreeRoot, baseCommit, targetCommit);
+        inspectedBranchDiff = true;
+        touched.push(...brDiff.touchedPaths);
+        protectedViolations.push(...brDiff.protectedViolations);
+      }
+    }
+  }
+
+  let stStdout = "";
+  let wtDiffText = "";
+  let hasWorktreeChanges = false;
+  const ranWorktreeCheck = isIsolatedWorktree || isCandidateBranch;
+
+  if (ranWorktreeCheck) {
     const st = spawnSync("git", ["-C", worktreeRoot, "status", "--porcelain", "-z", "-uall"], {
       shell: false,
       windowsHide: true,
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
     });
+    const wtDiff = spawnSync("git", ["-C", worktreeRoot, "diff", "--binary", "-M", "HEAD"], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const wtRaw = spawnSync("git", ["-C", worktreeRoot, "diff", "--raw", "-z", "-M", "HEAD"], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    inspectedWorktree = st.status === 0 && wtDiff.status === 0 && wtRaw.status === 0;
+
     if (st.status === 0 && st.stdout) {
-      for (const entry of parsePorcelainZ(st.stdout)) {
+      stStdout = st.stdout;
+      const entries = parsePorcelainZ(st.stdout);
+      if (entries.length > 0) hasWorktreeChanges = true;
+      for (const entry of entries) {
         for (const p of [entry.path, entry.oldPath].filter(Boolean)) {
           const norm = normalizeRelPath(p);
           if (norm) touched.push(norm);
@@ -517,29 +643,88 @@ function captureCandidateGitState(worktreeRoot, targetBranch = null) {
             protectedViolations.push(`${norm || p} (${entry.status})`);
           }
         }
+        if (entry.path) {
+          inspectWorktreeSymlinkTarget(worktreeRoot, entry.path, protectedViolations);
+        }
       }
     }
-    const wtDiff = spawnSync("git", ["-C", worktreeRoot, "diff", "--binary", "-M", "HEAD"], {
-      shell: false,
-      windowsHide: true,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    if (wtRaw.status === 0 && wtRaw.stdout) {
+      const rawEntries = parseDiffRawZ(wtRaw.stdout);
+      if (rawEntries.length > 0) hasWorktreeChanges = true;
+      for (const e of rawEntries) {
+        for (const p of [e.path, e.oldPath].filter(Boolean)) {
+          const norm = normalizeRelPath(p);
+          if (norm) touched.push(norm);
+          if (isUnsafeOrProtectedPath(p)) {
+            protectedViolations.push(`${norm || p} (${e.status}${e.isSymlink ? ",symlink" : ""})`);
+          }
+        }
+        if (e.newMode === "120000" && e.path) {
+          inspectWorktreeSymlinkTarget(worktreeRoot, e.path, protectedViolations);
+          const showIdx = spawnSync("git", ["-C", worktreeRoot, "show", `:${e.path}`], {
+            shell: false,
+            windowsHide: true,
+            encoding: "utf8",
+          });
+          if (showIdx.status === 0 && showIdx.stdout) {
+            const targetRaw = showIdx.stdout.trim();
+            const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(normalizeRelPath(e.path)), targetRaw));
+            if (isUnsafeOrProtectedPath(targetRaw) || isUnsafeOrProtectedPath(resolved)) {
+              protectedViolations.push(`${normalizeRelPath(e.path)} -> symlink(${targetRaw})`);
+            }
+          }
+        }
+      }
+    }
     if (wtDiff.status === 0 && wtDiff.stdout) {
-      diffChunks.push(wtDiff.stdout);
+      wtDiffText = wtDiff.stdout;
+      hasWorktreeChanges = true;
     }
   }
 
-  const rawDiff = diffChunks.join("\n");
+  let diffSha256;
+  let diffExcerpt;
+  if (brDiff && !hasWorktreeChanges) {
+    diffSha256 = brDiff.diffSha256;
+    diffExcerpt = brDiff.diffExcerpt;
+  } else if (brDiff && hasWorktreeChanges) {
+    const combinedRaw = [
+      brDiff.patchText || "",
+      stStdout ? `# Uncommitted worktree status\n${stStdout.replaceAll("\0", "\n")}` : "",
+      wtDiffText ? `# Uncommitted worktree diff\n${wtDiffText}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    diffSha256 = sha256Hex(combinedRaw);
+    diffExcerpt = redactPrivateSignals(combinedRaw).slice(0, MAX_AUDIT_DIFF_PROMPT_BYTES);
+  } else {
+    const rawDiff = [
+      stStdout && !wtDiffText ? `# Uncommitted worktree status\n${stStdout.replaceAll("\0", "\n")}` : "",
+      wtDiffText,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    diffSha256 = sha256Hex(rawDiff);
+    diffExcerpt = redactPrivateSignals(rawDiff).slice(0, MAX_AUDIT_DIFF_PROMPT_BYTES);
+  }
+
+  const freshGitVerifiedClean =
+    (inspectedBranchDiff || inspectedWorktree) &&
+    (!isCandidateBranch || inspectedBranchDiff) &&
+    (!ranWorktreeCheck || inspectedWorktree) &&
+    protectedViolations.length === 0;
+
   return {
     isGitRepo: true,
-    freshGitVerifiedClean: protectedViolations.length === 0,
+    freshGitVerifiedClean,
     commitSha,
-    diffSha256: sha256Hex(rawDiff),
-    diffExcerpt: redactPrivateSignals(rawDiff).slice(0, MAX_AUDIT_DIFF_PROMPT_BYTES),
+    baseCommit,
+    diffSha256,
+    diffExcerpt,
     gitTouched: Array.from(new Set(touched)),
     protectedViolations: Array.from(new Set(protectedViolations)),
     inspectedBranchDiff,
+    inspectedWorktree,
   };
 }
 
@@ -811,8 +996,9 @@ export async function scanRsiOpportunities(
   const isOverdriveRelevantFriction = (h) => {
     if (!h || typeof h !== "object") return false;
     const harness = String(h.harness || "").toLowerCase();
-    const proj = String(h.project || "").toLowerCase();
+    const proj = String(h.project || "").trim().toLowerCase();
     const label = String(h.label || "").toLowerCase();
+    if (proj && !proj.includes("overdrive")) return false;
     if (harness.includes("grok") && !proj.includes("overdrive")) return false;
     if (/^(?:x|web)\s*search\b|twitter/i.test(label) && !proj.includes("overdrive")) return false;
     return true;
@@ -916,7 +1102,12 @@ export async function scanRsiOpportunities(
   candidates.sort((a, b) => Number(b.metadata?.priority || 0) - Number(a.metadata?.priority || 0));
 
   const quietProjects = new Set(
-    (digest.wentQuietQuestions || []).map((q) => String(q.project || "").trim().toLowerCase()).filter(Boolean),
+    [
+      ...(Array.isArray(digest.quietProjects) ? digest.quietProjects : []),
+      ...(digest.wentQuietQuestions || []).map((q) => q?.project),
+    ]
+      .map((p) => String(p || "").trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase())
+      .filter(Boolean),
   );
 
   const saved = store.tx(() => {
@@ -924,11 +1115,39 @@ export async function scanRsiOpportunities(
     store.setRsiKv("latest_benchmark", benchmark);
     if (quietProjects.size > 0) {
       for (const prev of store.listRsiCandidates()) {
-        if (prev.status !== "proposed") continue;
-        const projKey = String(prev.targetRepo || "").trim().toLowerCase();
-        const projBase = path.basename(projKey);
-        if (quietProjects.has(projKey) || quietProjects.has(projBase)) {
+        if (prev.status === "promoted" || prev.status === "rolled_back") continue;
+        const projKey = String(prev.targetRepo || "").trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+        const projBase = projKey ? path.posix.basename(projKey) : "";
+        if (!quietProjects.has(projKey) && !(projBase && quietProjects.has(projBase))) continue;
+
+        if (prev.status === "proposed") {
           store.deleteRsiCandidate?.(prev.id);
+        } else if (["evaluated", "evaluated_pending_audit", "audited"].includes(prev.status)) {
+          clearAuditChallenge(store, prev.id);
+          const guardNote = `Rejected by quiet-project guard: target project "${prev.targetRepo}" has been quiet for >= 72h.`;
+          const nextMeta = {
+            ...(prev.metadata || {}),
+            quietProjectGuard: true,
+            quietProjectGuardNote: guardNote,
+          };
+          delete nextMeta.auditChallenge;
+          const prevAudit = prev.audit && typeof prev.audit === "object" ? prev.audit : null;
+          const nextAudit = {
+            ...(prevAudit || { auditKind: "quiet_project_guard", modelExecuted: false }),
+            verdict: "reject",
+            notes: guardNote,
+            reasons: Array.from(new Set([...(Array.isArray(prevAudit?.reasons) ? prevAudit.reasons : []), guardNote])),
+            auditedAt: prevAudit?.auditedAt || now,
+          };
+          store.upsertRsiCandidate(
+            buildValidatedCandidate({
+              ...prev,
+              status: "rejected",
+              audit: nextAudit,
+              metadata: nextMeta,
+              updatedAt: now,
+            }),
+          );
         }
       }
     }
@@ -1055,6 +1274,8 @@ export async function runRsiVerificationCycle(
     connectAnythingPath = defaultConnectAnythingBin(),
     crossFamilyAgent = null,
     worktreeRoot = DEFAULT_REPO_ROOT,
+    repoRoot = null,
+    baseRef = null,
     sourceBranch = null,
     touchesFiles = [],
     proposerFamily = null,
@@ -1069,7 +1290,7 @@ export async function runRsiVerificationCycle(
 
   const targetBranch = sourceBranch || existing.branchName || null;
   const explicitFiles = Array.isArray(touchesFiles) && touchesFiles.length > 0 ? touchesFiles : [];
-  const gitState = captureCandidateGitState(worktreeRoot, targetBranch);
+  const gitState = captureCandidateGitState(worktreeRoot, targetBranch, { repoRoot, baseRef });
 
   const baseFiles =
     explicitFiles.length > 0
@@ -1373,8 +1594,12 @@ export async function runRsiVerificationCycle(
     ...(existing.metadata || {}),
     touchesFiles: allTouched,
     verifiedCommitSha: commitSha,
+    verifiedBaseCommit: gitState.baseCommit,
     verifiedDiffSha256: diffSha256,
     verifiedBranch: targetBranch,
+    freshGitVerifiedClean: gitState.freshGitVerifiedClean,
+    inspectedBranchDiff: gitState.inspectedBranchDiff,
+    inspectedWorktree: gitState.inspectedWorktree,
   };
   delete updatedMetadata.auditChallenge;
 
@@ -1462,6 +1687,9 @@ export async function runRsiVerificationCycle(
     schemaVersion: SCHEMA_VERSION,
     ok: !rejected,
     readyToPromote: passedAudit,
+    freshGitVerifiedClean: gitState.freshGitVerifiedClean,
+    inspectedBranchDiff: gitState.inspectedBranchDiff,
+    inspectedWorktree: gitState.inspectedWorktree,
     candidate: updated,
     auditChallenge,
     run,

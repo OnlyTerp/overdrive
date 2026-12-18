@@ -186,6 +186,7 @@ export const ROUTES = Object.freeze({
   missionIngestPatch: (id) => `/api/missions/${encodeURIComponent(id)}/ingest-patch`,
   missionCloudSpawn: (id) => `/api/missions/${encodeURIComponent(id)}/cloud-spawn`,
   rsiOverview: () => "/api/rsi/overview",
+  rsiBenchmark: () => "/api/rsi/benchmark",
   rsiScan: () => "/api/rsi/scan",
   rsiCycle: () => "/api/rsi/cycle",
   rsiAudit: (id) => `/api/rsi/candidates/${encodeURIComponent(id)}/audit`,
@@ -349,21 +350,100 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const METRIC_KEY_RE = /^[a-zA-Z0-9_.-]+$/;
 const ISO_TZ_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const RATCHET_OPS = new Set([">=", "<=", "==", "delta>=", "delta<="]);
-const FORBIDDEN_PUBLIC_HOLDOUT_KEYS = new Set([
+export const FORBIDDEN_PUBLIC_HOLDOUT_KEYS = Object.freeze([
   "holdoutCmd",
   "holdoutEnv",
   "holdoutCwd",
   "holdoutMetrics",
+  "holdoutMetricsSpec",
   "holdoutStdout",
   "holdoutStderr",
   "holdoutRawOutput",
 ]);
-const STRICT_LOCAL_FORBIDDEN_PATTERNS = Object.freeze([
-  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
-  /(?:[A-Za-z]:\\Users\\|[A-Za-z]:\/Users\/|\/Users\/|\/home\/)[^\\/\s"']+/i,
-  /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._-]{16,})\b/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+const FORBIDDEN_PUBLIC_HOLDOUT_KEY_SET = new Set(FORBIDDEN_PUBLIC_HOLDOUT_KEYS);
+
+/**
+ * Shared browser-safe strict-local privacy pattern registry used by both
+ * `redactPrivateSignals` (src/intentions.mjs) and `validateIntentionDigest` (ui/contracts.js).
+ */
+export const STRICT_LOCAL_PRIVACY_RULES = Object.freeze([
+  Object.freeze({
+    id: "private_key_block",
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+    detect: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
+    replacement: "[REDACTED_PRIVATE_KEY]",
+  }),
+  Object.freeze({
+    id: "user_request_block",
+    pattern: /<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/gi,
+    detect: /<USER_REQUEST>/i,
+    replacement: "[REDACTED_PROMPT]",
+  }),
+  Object.freeze({
+    id: "raw_prompt_excerpt",
+    pattern: /\b(?:raw_?prompt|user_?prompt|system_?prompt|prompt_?excerpt)\s*[:=]\s*(?!\[REDACTED)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]{1,500})/gi,
+    detect: /\b(?:raw_?prompt|user_?prompt|system_?prompt|prompt_?excerpt)\s*[:=]\s*(?!\[REDACTED)/i,
+    replacement: "[REDACTED_PROMPT]",
+  }),
+  Object.freeze({
+    id: "url_credentials",
+    pattern: /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"'`]*:[^/\s@"'`]+)@((?:localhost|\[[0-9a-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+)(?::\d+)?)/gi,
+    detect: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@"'`]*:[^/\s@"'`]+@(?:localhost|\[[0-9a-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+)(?::\d+)?/i,
+    replacement: "$1[REDACTED_CREDS]@$3",
+  }),
+  Object.freeze({
+    id: "bearer_or_basic_auth",
+    pattern: /\b(Bearer|Basic)\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}/gi,
+    detect: /\b(?:Bearer|Basic)\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}/i,
+    replacement: "$1 [REDACTED]",
+  }),
+  Object.freeze({
+    id: "standalone_jwt",
+    pattern: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    detect: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+    replacement: "[REDACTED_JWT]",
+  }),
+  Object.freeze({
+    id: "provider_tokens",
+    pattern: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|npm_[A-Za-z0-9]{12,}|pypi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|lin_api_[A-Za-z0-9]{12,}|devin-session-token\$[^\s"'`,;]+)(?![A-Za-z0-9_-])/g,
+    detect: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|npm_[A-Za-z0-9]{12,}|pypi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|lin_api_[A-Za-z0-9]{12,}|devin-session-token\$[^\s"'`,;]+)(?![A-Za-z0-9_-])/,
+    replacement: "[REDACTED_TOKEN]",
+  }),
+  Object.freeze({
+    id: "cli_secret_flags",
+    pattern: /(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|oauth[-_]?token|bearer[-_]?token|session[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|access[-_]?key|password|passwd|secret|token)(?:\s+|=))(?!\[REDACTED)(?!--)['"]?(?!\[REDACTED)[^\s'"`,;]{4,}['"]?/gi,
+    detect: /--(?:api[-_]?key|access[-_]?token|auth[-_]?token|oauth[-_]?token|bearer[-_]?token|session[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|access[-_]?key|password|passwd|secret|token)(?:\s+|=)(?!\[REDACTED)(?!--)['"]?(?!\[REDACTED)[^\s'"`,;]{4,}['"]?/i,
+    replacement: "$1[REDACTED_TOKEN]",
+  }),
+  Object.freeze({
+    id: "env_secret_assignments",
+    pattern: /\b([A-Za-z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|OAUTH_TOKEN|PRIVATE_KEY|PASSWORD|SECRET|TOKEN)\s*[:=]\s*)(?!\[REDACTED)['"]?(?!\[REDACTED)[^\s'"`,;]{4,}['"]?/gi,
+    detect: /\b[A-Za-z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|OAUTH_TOKEN|PRIVATE_KEY|PASSWORD|SECRET|TOKEN)\s*[:=]\s*(?!\[REDACTED)['"]?(?!\[REDACTED)[^\s'"`,;]{4,}['"]?/i,
+    replacement: "$1[REDACTED_TOKEN]",
+  }),
+  Object.freeze({
+    id: "email_address",
+    pattern: /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,
+    detect: /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
+    replacement: "[REDACTED_EMAIL]",
+  }),
+  Object.freeze({
+    id: "home_directory_paths",
+    pattern: /(?:[A-Za-z]:\\\\Users\\\\|[A-Za-z]:\\Users\\|[A-Za-z]:\/Users\/|\/mnt\/[A-Za-z]\/Users\/|\/cygdrive\/[A-Za-z]\/Users\/|(?<![A-Za-z0-9_.-])\/[A-Za-z]\/Users\/|\/Users\/|\/home\/)[^\\/\s"'`]+/gi,
+    detect: /(?:[A-Za-z]:\\\\Users\\\\|[A-Za-z]:\\Users\\|[A-Za-z]:\/Users\/|\/mnt\/[A-Za-z]\/Users\/|\/cygdrive\/[A-Za-z]\/Users\/|(?<![A-Za-z0-9_.-])\/[A-Za-z]\/Users\/|\/Users\/|\/home\/)[^\\/\s"'`]+/i,
+    replacement: "[HOME]",
+  }),
+  Object.freeze({
+    id: "encoded_home_paths",
+    pattern: /(?:[A-Za-z]%3A%5C(?:%5C)?Users%5C(?:%5C)?|[A-Za-z]%3A%2FUsers%2F|%2Fmnt%2F[A-Za-z]%2FUsers%2F|%2Fcygdrive%2F[A-Za-z]%2FUsers%2F|%2FUsers%2F|%2Fhome%2F)[^%\s"'`]+/gi,
+    detect: /(?:[A-Za-z]%3A%5C(?:%5C)?Users%5C(?:%5C)?|[A-Za-z]%3A%2FUsers%2F|%2Fmnt%2F[A-Za-z]%2FUsers%2F|%2Fcygdrive%2F[A-Za-z]%2FUsers%2F|%2FUsers%2F|%2Fhome%2F)[^%\s"'`]+/i,
+    replacement: "[HOME]",
+  }),
 ]);
+
+export const STRICT_LOCAL_FORBIDDEN_PATTERNS = Object.freeze(
+  STRICT_LOCAL_PRIVACY_RULES.map((rule) => rule.detect),
+);
 const FORBIDDEN_RAW_INTENTION_KEYS = new Set([
   "rawPrompt",
   "rawTranscript",
@@ -416,6 +496,27 @@ export function validateDemoSeedResponse(res) {
   return { ok: true };
 }
 
+function scanForbiddenHoldoutKeys(val, errors, prefix, messageSuffix) {
+  if (Array.isArray(val)) {
+    val.forEach((item, idx) => scanForbiddenHoldoutKeys(item, errors, `${prefix}[${idx}]`, messageSuffix));
+    return;
+  }
+  if (!isPlainObject(val)) return;
+  for (const [k, v] of Object.entries(val)) {
+    if (v !== undefined && FORBIDDEN_PUBLIC_HOLDOUT_KEY_SET.has(k)) {
+      errors.push(`${prefix}.${k} ${messageSuffix}`);
+    } else if (v !== null && typeof v === "object") {
+      scanForbiddenHoldoutKeys(v, errors, `${prefix}.${k}`, messageSuffix);
+    }
+  }
+}
+
+function hasNonEmptyHoldoutMetricsSpec(val) {
+  if (Array.isArray(val)) return val.length > 0;
+  if (isPlainObject(val)) return Object.keys(val).length > 0;
+  return false;
+}
+
 /** Strip coordinator-private holdout configuration before persisting briefs or exposing public state. */
 export function toPublicRatchetSpec(spec) {
   if (!isPlainObject(spec)) return spec;
@@ -423,7 +524,12 @@ export function toPublicRatchetSpec(spec) {
   for (const key of FORBIDDEN_PUBLIC_HOLDOUT_KEYS) {
     delete copy[key];
   }
-  copy.holdoutConfigured = Boolean(spec.holdoutCmd || spec.holdoutConfigured);
+  copy.holdoutConfigured = Boolean(
+    spec.holdoutCmd || spec.holdoutMetrics || spec.holdoutMetricsSpec || spec.holdoutConfigured,
+  );
+  if (isPlainObject(copy.spec)) {
+    copy.spec = toPublicRatchetSpec(copy.spec);
+  }
   return copy;
 }
 
@@ -431,13 +537,22 @@ export function validateRatchetSpec(spec, { allowHoldout = false } = {}) {
   const errors = [];
   if (!isPlainObject(spec)) return resultFromErrors(["ratchet spec must be an object"]);
   if (!allowHoldout) {
-    for (const k of FORBIDDEN_PUBLIC_HOLDOUT_KEYS) {
-      if (spec[k] !== undefined) errors.push(`ratchet.${k} is coordinator-private and forbidden in worker/public specs`);
-    }
+    scanForbiddenHoldoutKeys(spec, errors, "ratchet", "is coordinator-private and forbidden in worker/public specs");
   } else if (spec.holdoutCmd !== undefined && !isNonEmptyString(spec.holdoutCmd)) {
     errors.push("ratchet.holdoutCmd must be non-empty when set");
   }
-  if (!Array.isArray(spec.metrics) || spec.metrics.length === 0) {
+  const hasHoldoutOnlySource = Boolean(
+    isNonEmptyString(spec.holdoutCmd) ||
+      hasNonEmptyHoldoutMetricsSpec(spec.holdoutMetrics) ||
+      hasNonEmptyHoldoutMetricsSpec(spec.holdoutMetricsSpec),
+  );
+  const allowEmptyPublicMetrics =
+    (allowHoldout && hasHoldoutOnlySource) || (!allowHoldout && spec.holdoutConfigured === true);
+  if (spec.metrics === undefined || (Array.isArray(spec.metrics) && spec.metrics.length === 0)) {
+    if (!allowEmptyPublicMetrics) {
+      errors.push("ratchet.metrics must be a non-empty array");
+    }
+  } else if (!Array.isArray(spec.metrics)) {
     errors.push("ratchet.metrics must be a non-empty array");
   } else {
     const seen = new Set();
@@ -486,9 +601,7 @@ export function validateRatchetSpec(spec, { allowHoldout = false } = {}) {
 export function validateRatchetResult(res) {
   const errors = [];
   if (!isPlainObject(res)) return resultFromErrors(["ratchetResult must be an object"]);
-  for (const k of FORBIDDEN_PUBLIC_HOLDOUT_KEYS) {
-    if (res[k] !== undefined) errors.push(`ratchetResult.${k} is forbidden in public payloads`);
-  }
+  scanForbiddenHoldoutKeys(res, errors, "ratchetResult", "is forbidden in public payloads");
   if (typeof res.ok !== "boolean") errors.push("ratchetResult.ok must be boolean");
   if (res.exitCode !== undefined && !Number.isInteger(res.exitCode)) errors.push("ratchetResult.exitCode must be integer");
   if (res.exitCode !== undefined && res.exitCode !== 0 && res.ok === true) {

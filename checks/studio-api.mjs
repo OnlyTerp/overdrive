@@ -241,6 +241,7 @@ describe("Overdrive Studio v0.2.0 HTTP API & security gate (g3)", () => {
     // 9. v0.3 /api/rsi/* routes: auth/CSRF/CSP enforcement & fail-closed promotion/rollback
     for (const [method, p] of [
       ["GET", "/api/rsi/overview"],
+      ["POST", "/api/rsi/benchmark"],
       ["POST", "/api/rsi/scan"],
       ["POST", "/api/rsi/cycle"],
       ["POST", "/api/rsi/candidates/c1/promote"],
@@ -275,6 +276,21 @@ describe("Overdrive Studio v0.2.0 HTTP API & security gate (g3)", () => {
     for (const c of rsiOverview.candidates) {
       assert.equal(validateRsiCandidate(c).ok, true);
     }
+
+    // 9b. POST /api/rsi/benchmark runs fresh Golden Benchmark and persists latest_benchmark
+    const benchRes = await fetch(`${srv.origin}/api/rsi/benchmark`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      body: JSON.stringify({ repoRoot: REPO_ROOT }),
+    });
+    assert.equal(benchRes.status, 200);
+    assert.equal(benchRes.headers.get("content-security-policy"), CSP_HEADER);
+    const benchJson = await benchRes.json();
+    assert.equal(benchJson.ok, true);
+    assert.equal(benchJson.schemaVersion, 1);
+    assert.equal(benchJson.benchmark.score, 100);
+    assert.equal(benchJson.benchmark.regressions, 0);
+    assert.equal(store.getRsiKv("latest_benchmark")?.score, 100);
 
     // Isolated mocked ledger for POST /api/rsi/scan
     const ledgerDir = mkdtempSync(path.join(TEST_SCRATCH_BASE, "api-rsi-ledger-"));
@@ -333,6 +349,60 @@ describe("Overdrive Studio v0.2.0 HTTP API & security gate (g3)", () => {
       });
       assert.equal(noAuditPromote.status, 400);
 
+      // Negative controls prior to valid challenge-bound audit submission -> HTTP 400
+      for (const badBody of [
+        {
+          // missing challengeToken
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          commitSha: cycJson.auditChallenge.commitSha,
+          diffSha256: cycJson.auditChallenge.diffSha256,
+          rawOutputDigest: "a".repeat(64),
+        },
+        {
+          // same auditorFamily as proposerFamily
+          auditorFamily: cycJson.auditChallenge.proposerFamily,
+          auditorModel: "gemini-4-hydrogen",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: cycJson.auditChallenge.token,
+          commitSha: cycJson.auditChallenge.commitSha,
+          diffSha256: cycJson.auditChallenge.diffSha256,
+          rawOutputDigest: "a".repeat(64),
+        },
+        {
+          // invalid rawOutputDigest
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: cycJson.auditChallenge.token,
+          commitSha: cycJson.auditChallenge.commitSha,
+          diffSha256: cycJson.auditChallenge.diffSha256,
+          rawOutputDigest: "not-valid-hex",
+        },
+        {
+          // modelExecuted: false
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: false,
+          challengeToken: cycJson.auditChallenge.token,
+          commitSha: cycJson.auditChallenge.commitSha,
+          diffSha256: cycJson.auditChallenge.diffSha256,
+          rawOutputDigest: "a".repeat(64),
+        },
+      ]) {
+        const badAud = await fetch(`${srv.origin}/api/rsi/candidates/${encodeURIComponent(cid)}/audit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+          body: JSON.stringify(badBody),
+        });
+        assert.equal(badAud.status, 400);
+      }
+
       const aud = await fetch(`${srv.origin}/api/rsi/candidates/${encodeURIComponent(cid)}/audit`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
@@ -351,6 +421,23 @@ describe("Overdrive Studio v0.2.0 HTTP API & security gate (g3)", () => {
       assert.equal(aud.status, 200);
       const audJson = await aud.json();
       assert.equal(audJson.candidate.status, "audited");
+
+      // Replay of consumed challengeToken MUST fail with HTTP 400
+      const replayAud = await fetch(`${srv.origin}/api/rsi/candidates/${encodeURIComponent(cid)}/audit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+        body: JSON.stringify({
+          auditorFamily: "openai",
+          auditorModel: "gpt-6-astra",
+          verdict: "approve",
+          modelExecuted: true,
+          challengeToken: cycJson.auditChallenge.token,
+          commitSha: cycJson.auditChallenge.commitSha,
+          diffSha256: cycJson.auditChallenge.diffSha256,
+          rawOutputDigest: "a".repeat(64),
+        }),
+      });
+      assert.equal(replayAud.status, 400);
     }
 
     // Negative controls on HTTP audit & promote hardening

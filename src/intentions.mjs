@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defaultArpdDir, defaultDriftPath, defaultLedgerPath, defaultMemoryPath } from "./paths.mjs";
-import { SCHEMA_VERSION, validateIntentionDigest } from "./ui-contracts.mjs";
+import { SCHEMA_VERSION, STRICT_LOCAL_PRIVACY_RULES, validateIntentionDigest } from "./ui-contracts.mjs";
 
 export const DEFAULT_LEDGER_PATH = defaultLedgerPath();
 export const DEFAULT_MEMORY_PATH = defaultMemoryPath();
@@ -30,38 +30,9 @@ const CLOUD_HARNESS_RE = /\b(?:cloud|devin|codex-cloud|claude-cloud|spawn|remote
 export function redactPrivateSignals(text) {
   if (text === null || text === undefined) return "";
   let out = String(text);
-
-  // 1. Private keys (multi-line PEM blocks or header-only fragments)
-  out = out.replace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
-    "[REDACTED_PRIVATE_KEY]",
-  );
-
-  // 2. Prompt block wrappers and explicit raw prompt excerpts
-  out = out.replace(/<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/gi, "[REDACTED_PROMPT]");
-  out = out.replace(
-    /\b(?:raw_?prompt|user_?prompt|system_?prompt|prompt_?excerpt)\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]{1,500})/gi,
-    "[REDACTED_PROMPT]",
-  );
-
-  // 3. Credentials / bearer tokens / provider API keys / env assignments
-  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
-  out = out.replace(
-    /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g,
-    "[REDACTED_TOKEN]",
-  );
-  out = out.replace(
-    /\b([A-Za-z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|OAUTH_TOKEN|PRIVATE_KEY|PASSWORD|SECRET|TOKEN)\s*[:=]\s*)['"]?[^\s'"`,;]{4,}['"]?/gi,
-    "$1[REDACTED_TOKEN]",
-  );
-
-  // 4. Email addresses
-  out = out.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[REDACTED_EMAIL]");
-
-  // 5. Windows & POSIX home directory usernames (including URL-encoded backslash variants)
-  out = out.replace(/(?:[A-Za-z]:\\Users\\|[A-Za-z]:\/Users\/|\/Users\/|\/home\/)[^\\/\s"'`]+/gi, "[HOME]");
-  out = out.replace(/(?:[A-Za-z]%3A%5CUsers%5C|%2FUsers%2F|%2Fhome%2F)[^%\s"'`]+/gi, "[HOME]");
-
+  for (const rule of STRICT_LOCAL_PRIVACY_RULES) {
+    out = out.replace(rule.pattern, rule.replacement);
+  }
   return out;
 }
 
@@ -131,19 +102,22 @@ function safeGet(db, sql, params = []) {
   }
 }
 
-function normalizeProjectName(project, cwd, harness) {
+export function normalizeProjectName(project, cwd, harness) {
   const rawProj = String(project || "").trim();
   if (rawProj && rawProj !== "." && rawProj !== "~") {
-    const clean = redactPrivateSignals(rawProj).replace(/^\[HOME\][\\/]?/i, "");
-    if (clean) return clean;
+    const clean = redactPrivateSignals(rawProj).replace(/^\[HOME\](?:[\\/]+|$)/i, "").trim();
+    if (clean && clean !== "[HOME]") return clean;
   }
   const rawCwd = String(cwd || "").trim();
   if (rawCwd) {
-    const norm = rawCwd.replaceAll("\\", "/").replace(/\/+$/, "");
-    const parts = norm.split("/").filter(Boolean);
-    const tail = parts[parts.length - 1] || "";
-    if (tail && !/^[A-Za-z]:$/.test(tail) && !/^(users|home)$/i.test(tail)) {
-      return redactPrivateSignals(tail);
+    const redactedCwd = redactPrivateSignals(rawCwd);
+    const norm = redactedCwd.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (norm && norm !== "[HOME]") {
+      const parts = norm.split("/").filter(Boolean);
+      const tail = parts[parts.length - 1] || "";
+      if (tail && tail !== "[HOME]" && !/^[A-Za-z]:$/.test(tail) && !/^(users|home)$/i.test(tail)) {
+        return redactPrivateSignals(tail);
+      }
     }
   }
   return redactPrivateSignals(String(harness || "workspace").trim() || "workspace");
@@ -194,6 +168,7 @@ function mineLedger(ledgerPath, nowMs, driftAlerts) {
     freePoolPct: 0,
     activeFocus: [],
     wentQuietQuestions: [],
+    quietProjects: [],
     frictionHotspots: [],
     unparseableSources: 0,
   };
@@ -369,6 +344,7 @@ function mineLedger(ledgerPath, nowMs, driftAlerts) {
 
       const activeFocus = [];
       const wentQuietQuestions = [];
+      const quietProjects = [];
       for (const agg of byProject.values()) {
         const quietHours = Math.max(0, (nowMs - agg.lastActiveMs) / 3_600_000);
         const roundedQuiet = round1(quietHours);
@@ -386,19 +362,22 @@ function mineLedger(ledgerPath, nowMs, driftAlerts) {
             momentum,
             signal: "active",
           });
-        } else if (roundedQuiet >= 72 && quietHours <= 14 * 24) {
-          const roundedHours = Math.max(72, Math.round(quietHours));
-          wentQuietQuestions.push({
-            kind: "owner_question",
-            autoDispatch: false,
-            project: agg.project,
-            quietHours: roundedHours,
-            lastActiveAt: agg.lastActiveAt,
-            recentSessions: agg.sessions,
-            question: redactPrivateSignals(
-              `Project "${agg.project}" had ${agg.sessions} session(s) recently and has been quiet for ~${roundedHours}h. Keep paused, archive, or resume with a targeted mission?`,
-            ),
-          });
+        } else {
+          quietProjects.push(agg.project);
+          if (quietHours <= 14 * 24) {
+            const roundedHours = Math.max(72, Math.round(quietHours));
+            wentQuietQuestions.push({
+              kind: "owner_question",
+              autoDispatch: false,
+              project: agg.project,
+              quietHours: roundedHours,
+              lastActiveAt: agg.lastActiveAt,
+              recentSessions: agg.sessions,
+              question: redactPrivateSignals(
+                `Project "${agg.project}" had ${agg.sessions} session(s) recently and has been quiet for ~${roundedHours}h. Keep paused, archive, or resume with a targeted mission?`,
+              ),
+            });
+          }
         }
       }
 
@@ -406,6 +385,7 @@ function mineLedger(ledgerPath, nowMs, driftAlerts) {
       wentQuietQuestions.sort((a, b) => b.recentSessions - a.recentSessions || a.quietHours - b.quietHours);
       result.activeFocus = activeFocus.slice(0, 15);
       result.wentQuietQuestions = wentQuietQuestions.slice(0, 10);
+      result.quietProjects = Array.from(new Set(quietProjects)).sort();
     }
 
     // Recent-window friction hotspots (last 30d) tagged by harness + project so stale/unrelated history cannot skew Overdrive
@@ -526,8 +506,8 @@ function mineLedger(ledgerPath, nowMs, driftAlerts) {
         ? `m.kind IN ('compaction', 'turn_aborted', 'llm_retry') AND (${tsExpr} IS NULL OR ${tsExpr} >= ?)`
         : "m.kind IN ('compaction', 'turn_aborted', 'llm_retry')";
       const params = canFilterTs ? [cutoffIso] : [];
-      const hCol = sessJoin && marksCols.has("session_uid") ? `${harnessSel} AS harness` : "'' AS harness";
-      const groupBy = sessJoin && marksCols.has("session_uid") ? `m.kind, ${harnessSel}` : "m.kind";
+      const hCol = sessJoin && marksCols.has("session_uid") ? `${harnessSel} AS harness, ${projSel} AS project` : "'' AS harness, '' AS project";
+      const groupBy = sessJoin && marksCols.has("session_uid") ? `m.kind, ${harnessSel}, ${projSel}` : "m.kind";
       if (canFilterTs || !result.latestSessionAt || Date.parse(result.latestSessionAt) >= nowMs - 30 * 86_400_000) {
         for (const r of safeAll(
           db,
@@ -535,10 +515,12 @@ function mineLedger(ledgerPath, nowMs, driftAlerts) {
           params,
         )) {
           const harness = redactPrivateSignals(String(r.harness || "").trim());
+          const project = r.project ? normalizeProjectName(r.project, "", r.harness) : "";
           hotspots.push({
             kind: redactPrivateSignals(String(r.kind)),
             label: redactPrivateSignals(String(r.kind)),
             ...(harness ? { harness } : {}),
+            ...(project ? { project } : {}),
             count: Number(r.n || 0),
             detail: redactPrivateSignals(`${harness ? `[${harness}] ` : ""}Mark "${r.kind}" occurred ${r.n} time(s)`),
           });
@@ -703,6 +685,7 @@ export function mineIntentionDigest({
     freePoolPct: ledger.freePoolPct,
     activeFocus: ledger.activeFocus,
     wentQuietQuestions: ledger.wentQuietQuestions,
+    quietProjects: ledger.quietProjects,
     frictionHotspots: ledger.frictionHotspots,
     driftAlerts: driftAlerts.slice(0, 12),
     sourcesSummary: {

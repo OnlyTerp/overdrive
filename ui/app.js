@@ -755,8 +755,12 @@ export async function createStudioApp({ doc = globalThis.document, store: inject
       }
     },
     scanRsi: () => void store.scanRsi(),
-    runRsiBenchmark: () => void store.runRsiCycle(null),
-    runRsiCycle: (candidateId) => void store.runRsiCycle(candidateId),
+    runRsiBenchmark: () => void store.runRsiBenchmark(),
+    runRsiCycle: (candidateId, opts = {}) => void store.runRsiCycle(candidateId, opts),
+    runRsiCycleAndAudit: (candidateId) => void store.runRsiCycle(candidateId, { runCrossFamilyAudit: true }),
+    openRsiAuditDrawer: (candidateId) => store.openRsiAuditDrawer(candidateId),
+    closeRsiAuditDrawer: () => store.closeRsiAuditDrawer(),
+    submitRsiAudit: (candidateId, receipt) => void store.submitRsiAudit(candidateId, receipt),
     armPromoteRsi: (cand) => {
       if (!cand?.id) return;
       store.armAction({
@@ -1406,6 +1410,10 @@ export async function createStudioApp({ doc = globalThis.document, store: inject
         onScan: actions.scanRsi,
         onRunBenchmark: actions.runRsiBenchmark,
         onCycle: actions.runRsiCycle,
+        onCycleAndAudit: actions.runRsiCycleAndAudit,
+        onOpenAudit: actions.openRsiAuditDrawer,
+        onCloseAudit: actions.closeRsiAuditDrawer,
+        onSubmitAudit: actions.submitRsiAudit,
         onArmPromote: actions.armPromoteRsi,
         onArmRollback: actions.armRollbackRsi,
       });

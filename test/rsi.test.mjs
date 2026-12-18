@@ -6,9 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runRsiBenchmark } from "../checks/rsi-benchmark.mjs";
-import { DEFAULT_LEDGER_PATH, mineIntentionDigest, redactPrivateSignals } from "../src/intentions.mjs";
+import { DEFAULT_LEDGER_PATH, mineIntentionDigest, normalizeProjectName, redactPrivateSignals } from "../src/intentions.mjs";
 import { createToolHandler } from "../src/mcp.mjs";
 import {
+  captureCandidateGitState,
   getRsiOverview,
   normalizeRelPath,
   parseCrossFamilyAuditOutput,
@@ -21,7 +22,18 @@ import {
 } from "../src/rsi.mjs";
 import { startStudioServer } from "../src/server.mjs";
 import { OverdriveStore } from "../src/store.mjs";
-import { validateIntentionDigest, validateRatchetSpec, validateRsiCandidate } from "../src/ui-contracts.mjs";
+import {
+  FORBIDDEN_PUBLIC_HOLDOUT_KEYS,
+  ROUTES,
+  toPublicRatchetSpec,
+  validateIntentionDigest,
+  validateRatchetResult,
+  validateRatchetSpec,
+  validateRsiCandidate,
+} from "../src/ui-contracts.mjs";
+import { createMockDom, h } from "../ui/dom.js";
+import { renderRsiView, validateAuditReceiptDraft } from "../ui/rsi-view.js";
+import { createStudioStore } from "../ui/store.js";
 
 import { defaultTestScratchBase } from "../src/paths.mjs";
 
@@ -362,9 +374,9 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
     assert.equal(tamperCycle.candidate.status, "rejected");
     await assert.rejects(() => promoteRsiCandidate(store, selfCand.id, { repoRoot: repo }), /harness/i);
 
-    // 3. Same-family audit blocks promotion
+    // 3. Same-family audit blocks promotion (run against isolated clean temp repo so prior touchesHarness can clear legitimately)
     const sameFamCycle = await runRsiVerificationCycle(store, selfCand.id, {
-      worktreeRoot: REPO_ROOT,
+      worktreeRoot: repo,
       touchesFiles: ["src/routing.mjs"],
       proposerFamily: "google",
       auditorFamily: "google",
@@ -376,7 +388,7 @@ describe("Overdrive v0.3.0 Golden Benchmark, Ratcheted RSI & Rollback", () => {
 
     // 4. Default cycle without cross-family execution returns evaluated_pending_audit and blocks promote until real audit receipt!
     const detOnly = await runRsiVerificationCycle(store, selfCand.id, {
-      worktreeRoot: REPO_ROOT,
+      worktreeRoot: repo,
       touchesFiles: ["src/routing.mjs"],
       proposerFamily: "google",
       evaluatorFn: async () => ({ score: 100, regressions: 0 }),
@@ -1335,5 +1347,634 @@ describe("Wave 1 RSI Hardening: Harness Diff Gates, Immutable Rollback & Challen
     assert.equal(localCliCycle.candidate.audit.auditorFamily, "openai");
     assert.ok(localPromptSeen.includes(localCliCycle.candidate.audit.commitSha));
     assert.ok(localPromptSeen.includes(localCliCycle.candidate.audit.diffSha256));
+  });
+});
+
+describe("Wave 2 RSI Hardening: Worktree Base Diff, Privacy Sync, Quiet Lifecycle, Holdout Contracts & Studio UI", () => {
+  it("resolves linked-worktree true base commit, blocks committed/uncommitted harness tamper, and preserves sticky touchesHarness on DEFAULT_REPO_ROOT (f3527078)", async () => {
+    const { repo, run } = initTempGitRepo();
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "routing.mjs"), "export const ROUTE = 1;\n", "utf8");
+    run("add", "-A");
+    run("commit", "-m", "seed baseline routing file");
+    const mainHead = run("rev-parse", "HEAD").stdout.trim();
+
+    const store = new OverdriveStore(makeTempDir("wave2-wt-store"));
+    cleanupFns.push(() => store.close());
+
+    const seedCand = (id, branchName, extra = {}) =>
+      store.upsertRsiCandidate({
+        id,
+        category: "self-modernize",
+        targetRepo: repo,
+        tier: "self_sandbox",
+        title: `Candidate ${id}`,
+        rationale: "Wave 2 worktree diff test",
+        evidenceRefs: ["test:wave2-wt"],
+        status: "proposed",
+        baselineScore: 100,
+        candidateScore: null,
+        regressions: 0,
+        touchesHarness: false,
+        humanApproved: false,
+        branchName,
+        proposer: { family: "google", modelId: "gemini-4-carbon" },
+        metadata: { touchesFiles: ["src/routing.mjs"] },
+        ...extra,
+      });
+
+    // 1. Positive control: linked worktree on rsi/clean-wt auto-discovers main repo HEAD via --git-common-dir,
+    // computes exact non-empty diffSha256, and succeeds in promoteRsiCandidate(applyGitMerge: true)
+    const wtClean = path.join(makeTempDir("wt-clean-parent"), "wt-clean");
+    run("worktree", "add", "-b", "rsi/clean-wt", wtClean, "HEAD");
+    cleanupFns.push(() => {
+      spawnSync("git", ["-C", repo, "worktree", "remove", "--force", wtClean], { shell: false, windowsHide: true });
+    });
+    writeFileSync(path.join(wtClean, "src", "routing.mjs"), "export const ROUTE = 42;\n", "utf8");
+    const runWt = (wtDir, ...argv) => {
+      const r = spawnSync("git", ["-C", wtDir, ...argv], { shell: false, windowsHide: true, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`git ${argv.join(" ")} failed: ${r.stderr || r.stdout}`);
+      return r;
+    };
+    runWt(wtClean, "add", "src/routing.mjs");
+    runWt(wtClean, "commit", "-m", "clean routing upgrade in linked worktree");
+    const cleanWtTip = runWt(wtClean, "rev-parse", "HEAD").stdout.trim();
+    assert.notEqual(cleanWtTip, mainHead);
+
+    seedCand("cand-wt-clean", "rsi/clean-wt");
+    const cleanCycle = await runRsiVerificationCycle(store, "cand-wt-clean", {
+      worktreeRoot: wtClean,
+      sourceBranch: "rsi/clean-wt",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    const emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert.equal(cleanCycle.ok, true);
+    assert.equal(cleanCycle.freshGitVerifiedClean, true);
+    assert.equal(cleanCycle.inspectedBranchDiff, true);
+    assert.equal(cleanCycle.inspectedWorktree, true);
+    assert.equal(cleanCycle.candidate.status, "evaluated_pending_audit");
+    assert.equal(cleanCycle.auditChallenge.commitSha, cleanWtTip);
+    assert.notEqual(cleanCycle.auditChallenge.diffSha256, emptySha256, "linked-worktree diffSha256 must not be empty self-diff");
+
+    // Dirty uncommitted benign edit in wtClean MUST change diffSha256 so dirty edits never match clean merge digest
+    writeFileSync(path.join(wtClean, "UNTRACKED_NOTE.txt"), "dirty note\n", "utf8");
+    const dirtyState = captureCandidateGitState(wtClean, "rsi/clean-wt");
+    assert.notEqual(dirtyState.diffSha256, cleanCycle.auditChallenge.diffSha256);
+    rmSync(path.join(wtClean, "UNTRACKED_NOTE.txt"), { force: true });
+
+    await submitRsiAuditReceipt(store, "cand-wt-clean", {
+      auditorFamily: "openai",
+      auditorModel: "gpt-6-astra",
+      verdict: "approve",
+      modelExecuted: true,
+      challengeToken: cleanCycle.auditChallenge.token,
+      commitSha: cleanCycle.auditChallenge.commitSha,
+      diffSha256: cleanCycle.auditChallenge.diffSha256,
+      rawOutputDigest: "a".repeat(64),
+    });
+
+    const promClean = await promoteRsiCandidate(store, "cand-wt-clean", {
+      repoRoot: repo,
+      applyGitMerge: true,
+      sourceBranch: "rsi/clean-wt",
+    });
+    assert.equal(promClean.ok, true);
+    assert.equal(promClean.mergeState, "merged_ff_only");
+    assert.equal(promClean.mergedCommit, cleanWtTip);
+    assert.equal(run("rev-parse", "HEAD").stdout.trim(), cleanWtTip);
+
+    // Seed protected harness file on main before testing committed & uncommitted harness tamper in linked worktrees
+    mkdirSync(path.join(repo, "checks"), { recursive: true });
+    writeFileSync(path.join(repo, "checks", "rsi-benchmark.mjs"), "export const BENCH = 1;\n", "utf8");
+    run("add", "checks/rsi-benchmark.mjs");
+    run("commit", "-m", "add baseline harness file for tamper controls");
+
+    // 2. Negative control: committed edit to checks/rsi-benchmark.mjs in a linked worktree fails closed
+    const wtTamperCommitted = path.join(makeTempDir("wt-tamper-c-parent"), "wt-tamper-committed");
+    run("worktree", "add", "-b", "rsi/tamper-wt-committed", wtTamperCommitted, "HEAD");
+    cleanupFns.push(() => {
+      spawnSync("git", ["-C", repo, "worktree", "remove", "--force", wtTamperCommitted], { shell: false, windowsHide: true });
+    });
+    writeFileSync(path.join(wtTamperCommitted, "checks", "rsi-benchmark.mjs"), "export const BENCH = 999;\n", "utf8");
+    runWt(wtTamperCommitted, "add", "checks/rsi-benchmark.mjs");
+    runWt(wtTamperCommitted, "commit", "-m", "committed harness tamper in linked worktree");
+
+    seedCand("cand-wt-tamper-c", "rsi/tamper-wt-committed");
+    const tamperCommitted = await runRsiVerificationCycle(store, "cand-wt-tamper-c", {
+      worktreeRoot: wtTamperCommitted,
+      sourceBranch: "rsi/tamper-wt-committed",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(tamperCommitted.ok, false);
+    assert.equal(tamperCommitted.freshGitVerifiedClean, false);
+    assert.equal(tamperCommitted.candidate.touchesHarness, true);
+    assert.equal(tamperCommitted.candidate.status, "rejected");
+    assert.equal(tamperCommitted.auditChallenge, null);
+
+    // 3. Negative control: uncommitted edit to checks/rsi-benchmark.mjs in a linked worktree (even with clean commit!) fails closed
+    const wtTamperDirty = path.join(makeTempDir("wt-tamper-d-parent"), "wt-tamper-dirty");
+    run("worktree", "add", "-b", "rsi/tamper-wt-dirty", wtTamperDirty, "HEAD");
+    cleanupFns.push(() => {
+      spawnSync("git", ["-C", repo, "worktree", "remove", "--force", wtTamperDirty], { shell: false, windowsHide: true });
+    });
+    writeFileSync(path.join(wtTamperDirty, "src", "routing.mjs"), "export const ROUTE = 43;\n", "utf8");
+    runWt(wtTamperDirty, "add", "src/routing.mjs");
+    runWt(wtTamperDirty, "commit", "-m", "clean commit before dirty harness edit");
+    writeFileSync(path.join(wtTamperDirty, "checks", "rsi-benchmark.mjs"), "export const BENCH = 0;\n", "utf8");
+
+    seedCand("cand-wt-tamper-d", "rsi/tamper-wt-dirty");
+    const tamperDirty = await runRsiVerificationCycle(store, "cand-wt-tamper-d", {
+      worktreeRoot: wtTamperDirty,
+      sourceBranch: "rsi/tamper-wt-dirty",
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(tamperDirty.ok, false);
+    assert.equal(tamperDirty.freshGitVerifiedClean, false);
+    assert.equal(tamperDirty.candidate.touchesHarness, true);
+    assert.equal(tamperDirty.candidate.status, "rejected");
+    assert.equal(tamperDirty.auditChallenge, null);
+
+    // 4. Negative control: DEFAULT_REPO_ROOT with missing targetBranch and clean touchesFiles keeps freshGitVerifiedClean=false and sticky touchesHarness=true
+    seedCand("cand-sticky-default-root", "rsi/nonexistent-branch-xyz", {
+      targetRepo: REPO_ROOT,
+      touchesHarness: true,
+      status: "rejected",
+    });
+    const stickyCycle = await runRsiVerificationCycle(store, "cand-sticky-default-root", {
+      worktreeRoot: REPO_ROOT,
+      sourceBranch: "rsi/nonexistent-branch-xyz",
+      touchesFiles: ["src/routing.mjs"],
+      evaluatorFn: async () => ({ score: 100, regressions: 0 }),
+    });
+    assert.equal(stickyCycle.freshGitVerifiedClean, false);
+    assert.equal(stickyCycle.inspectedBranchDiff, false);
+    assert.equal(stickyCycle.inspectedWorktree, false);
+    assert.equal(stickyCycle.candidate.touchesHarness, true, "prior touchesHarness must stay sticky without fresh git verification");
+    assert.equal(stickyCycle.candidate.status, "rejected");
+    assert.equal(stickyCycle.ok, false);
+  });
+
+  it("enforces centralized strict-local privacy redaction, username-safe project normalization, quiet-project pruning, and marks project tagging (67d324b6)", async () => {
+    // 1. normalizeProjectName never leaks local OS usernames from home directories
+    assert.equal(normalizeProjectName("", "/Users/alice", "codex"), "codex");
+    assert.equal(normalizeProjectName(".", "/home/bob", "claude"), "claude");
+    assert.equal(normalizeProjectName("~", "/mnt/c/Users/carol", "codex"), "codex");
+    assert.equal(normalizeProjectName("", "C:\\Users\\dave", ""), "workspace");
+    assert.equal(normalizeProjectName("", "/c/Users/eve", "claude"), "claude");
+    assert.equal(normalizeProjectName("", "/mnt/c/Users/carol/repos/my-proj", "codex"), "my-proj");
+
+    // 2. redactPrivateSignals & validateIntentionDigest stay synchronized on modern credentials & cross-platform paths
+    const leakSamples = [
+      { label: "jwt", raw: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", needle: "dozjgNryP4J3" },
+      { label: "basic_auth", raw: "Authorization: Basic dXNlcjpzZWNyZXRwYXNz", needle: "dXNlcjpzZWNyZXRwYXNz" },
+      { label: "localhost_creds", raw: "http://admin:superpass99@localhost:8080/api", needle: "superpass99" },
+      { label: "ip_creds", raw: "postgres://alice:pwSecret123@127.0.0.1:5432/db", needle: "pwSecret123" },
+      { label: "aws_asia", raw: "key=ASIAIOSFODNN7EXAMPLE", needle: "ASIAIOSFODNN7EXAMPLE" },
+      { label: "npm_token", raw: "npm_1234567890abcdef1234", needle: "npm_1234567890abcdef1234" },
+      { label: "pypi_token", raw: "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1", needle: "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1" },
+      { label: "hf_token", raw: "hf_aBcDeFgHiJkLmNoPqRsTuVwX", needle: "hf_aBcDeFgHiJkLmNoPqRsTuVwX" },
+      { label: "glpat_token", raw: "glpat-abc123def456ghi789jk", needle: "glpat-abc123def456ghi789jk" },
+      { label: "lin_api_token", raw: "lin_api_1234567890abcdef12", needle: "lin_api_1234567890abcdef12" },
+      { label: "devin_token", raw: "devin-session-token$secret_payload_999", needle: "secret_payload_999" },
+      { label: "cli_secret_flag", raw: "cli --api-key mySecretCliKey99 --token topSecretTok1", needle: "mySecretCliKey99" },
+      { label: "wsl_home", raw: "/mnt/c/Users/carol/repos/demo", needle: "carol" },
+      { label: "msys_home", raw: "/c/Users/eve/work", needle: "eve" },
+      { label: "double_escaped_win_home", raw: "C:\\\\Users\\\\frank\\\\repos\\\\app", needle: "frank" },
+    ];
+    const baseDigest = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-18T00:00:00Z",
+      privacyMode: "strict_local",
+      totalSessions: 2,
+      cloudOffloadPct: 50,
+      freePoolPct: 50,
+      activeFocus: [],
+      wentQuietQuestions: [],
+      frictionHotspots: [],
+      driftAlerts: [],
+    };
+    for (const s of leakSamples) {
+      const redacted = redactPrivateSignals(s.raw);
+      assert.equal(redacted.includes(s.needle), false, `redactPrivateSignals failed to strip ${s.label}: ${redacted}`);
+      // Negative control: unredacted digest MUST fail validateIntentionDigest
+      const badCheck = validateIntentionDigest({
+        ...baseDigest,
+        driftAlerts: [{ source: s.label, severity: "info", message: s.raw }],
+      });
+      assert.equal(badCheck.ok, false, `validateIntentionDigest should reject unredacted ${s.label}`);
+      // Positive control: redacted digest MUST pass validateIntentionDigest
+      const goodCheck = validateIntentionDigest({
+        ...baseDigest,
+        driftAlerts: [{ source: s.label, severity: "info", message: redacted }],
+      });
+      assert.equal(goodCheck.ok, true, `validateIntentionDigest should accept redacted ${s.label}: ${goodCheck.errors.join("; ")}`);
+    }
+
+    // 3. Quiet-project lifecycle guard (73h AND 20d >14d) + marks project tagging & external marks exclusion
+    const fxDir = makeTempDir("wave2-quiet-marks");
+    const ledgerPath = path.join(fxDir, "ledger.sqlite");
+    const nowDate = new Date("2026-12-18T12:00:00Z");
+    const nowMs = nowDate.getTime();
+    const isoAgoH = (hAgo) => new Date(nowMs - hAgo * 3_600_000).toISOString();
+
+    const ldb = new DatabaseSync(ledgerPath);
+    ldb.exec(`
+      CREATE TABLE sessions (uid TEXT PRIMARY KEY, harness TEXT, project TEXT, cwd TEXT, title TEXT, started_at TEXT, ended_at TEXT, models TEXT, n_llm INT, n_tool INT, tokens_in INT, tokens_out INT, cost_usd REAL, is_subagent INT);
+      CREATE TABLE tool_calls (session_uid TEXT, tool TEXT, status TEXT, duplicate_of TEXT);
+      CREATE TABLE llm_calls (session_uid TEXT, model TEXT, status TEXT, error_type TEXT, retries INT);
+      CREATE TABLE marks (session_uid TEXT, kind TEXT, value TEXT, ts TEXT);
+      CREATE TABLE sources (name TEXT, last_ts TEXT, parseable INT, note TEXT);
+    `);
+    ldb.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+      "s-ext-active", "claude", "external-app", "/workspace/external-app", "ext", isoAgoH(3), isoAgoH(2), "claude-opus-5-5", 5, 5, 1000, 500, 0.2, 0,
+    );
+    ldb.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+      "s-quiet-73h", "codex", "quiet-73h", "/workspace/quiet-73h", "q73", isoAgoH(74), isoAgoH(73), "gpt-6-astra", 2, 2, 1000, 500, 0.1, 0,
+    );
+    ldb.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+      "s-quiet-20d", "claude", "quiet-20d", "/workspace/quiet-20d", "q20d", isoAgoH(20 * 24 + 1), isoAgoH(20 * 24), "claude-opus-5-5", 2, 2, 1000, 500, 0.1, 0,
+    );
+    // High-count compaction & turn_aborted marks belonging strictly to external-app
+    for (let i = 0; i < 6; i++) {
+      ldb.prepare("INSERT INTO marks VALUES (?,?,?,?)").run("s-ext-active", "compaction", "ctx", isoAgoH(2));
+      ldb.prepare("INSERT INTO marks VALUES (?,?,?,?)").run("s-ext-active", "turn_aborted", "abort", isoAgoH(2));
+    }
+    ldb.close();
+
+    const digest = mineIntentionDigest({ ledgerPath, memoryPath: null, driftPath: null, arpdDir: null, now: nowDate });
+    assert.equal(validateIntentionDigest(digest).ok, true);
+    assert.ok(digest.quietProjects.includes("quiet-73h"));
+    assert.ok(digest.quietProjects.includes("quiet-20d"));
+    assert.equal(digest.wentQuietQuestions.length, 1);
+    assert.equal(digest.wentQuietQuestions[0].project, "quiet-73h");
+    assert.equal(digest.wentQuietQuestions[0].kind, "owner_question");
+    assert.equal(digest.wentQuietQuestions[0].autoDispatch, false);
+    const extMark = digest.frictionHotspots.find((h) => h.kind === "compaction");
+    assert.ok(extMark, "expected compaction mark hotspot");
+    assert.equal(extMark.project, "external-app", "marks hotspot must carry normalized project tag");
+
+    const store = new OverdriveStore(makeTempDir("wave2-quiet-store"));
+    cleanupFns.push(() => store.close());
+    const mkCand = (id, targetRepo, status, extra = {}) =>
+      store.upsertRsiCandidate({
+        id,
+        category: "project-proposal",
+        targetRepo,
+        tier: "proposal_only",
+        title: `Cand ${id}`,
+        rationale: "Quiet lifecycle guard test",
+        evidenceRefs: ["test:quiet"],
+        status,
+        baselineScore: 100,
+        candidateScore: status === "proposed" ? null : 100,
+        regressions: 0,
+        touchesHarness: false,
+        humanApproved: status === "promoted" || status === "rolled_back",
+        prePromoteCommit: status === "promoted" || status === "rolled_back" ? "abcdef1234567890abcdef1234567890abcdef12" : null,
+        proposer: { family: "google", modelId: "gemini-4-carbon" },
+        audit:
+          status === "audited" || status === "promoted" || status === "rolled_back"
+            ? {
+                verdict: "approve",
+                auditKind: "external_model_receipt",
+                modelExecuted: true,
+                auditorFamily: "openai",
+                auditorModel: "gpt-6-astra",
+                commitSha: "abcdef1234567890abcdef1234567890abcdef12",
+                diffSha256: "a".repeat(64),
+              }
+            : null,
+        metadata: {},
+        ...extra,
+      });
+
+    for (const proj of ["quiet-73h", "quiet-20d"]) {
+      mkCand(`c-${proj}-proposed`, proj, "proposed");
+      mkCand(`c-${proj}-evaluated`, proj, "evaluated");
+      mkCand(`c-${proj}-pending`, proj, "evaluated_pending_audit");
+      mkCand(`c-${proj}-audited`, proj, "audited");
+      mkCand(`c-${proj}-promoted`, proj, "promoted");
+      mkCand(`c-${proj}-rolled`, proj, "rolled_back");
+    }
+
+    const scan = await scanRsiOpportunities(store, {
+      intentionsOpts: { ledgerPath, memoryPath: null, driftPath: null, arpdDir: null, now: nowDate },
+      benchmarkRoot: REPO_ROOT,
+      repoRoot: REPO_ROOT,
+    });
+
+    // External marks friction must NOT attach to rsi-self-modernize-routing
+    const modCand = scan.candidates.find((c) => c.id === "rsi-self-modernize-routing");
+    assert.ok(modCand);
+    assert.equal(modCand.title.includes("compaction"), false);
+    assert.equal(modCand.title.includes("turn_aborted"), false);
+
+    // Quiet candidates (73h AND 20d): proposed deleted; evaluated/pending/audited -> rejected; promoted/rolled_back untouched!
+    for (const proj of ["quiet-73h", "quiet-20d"]) {
+      assert.equal(store.getRsiCandidate(`c-${proj}-proposed`), null, `proposed candidate for ${proj} must be deleted`);
+      for (const st of ["evaluated", "pending", "audited"]) {
+        const row = store.getRsiCandidate(`c-${proj}-${st}`);
+        assert.ok(row, `pre-promotion candidate ${proj}-${st} should exist as rejected`);
+        assert.equal(row.status, "rejected", `pre-promotion candidate ${proj}-${st} must become rejected`);
+        assert.equal(row.metadata?.quietProjectGuard, true);
+      }
+      assert.equal(store.getRsiCandidate(`c-${proj}-promoted`)?.status, "promoted");
+      assert.equal(store.getRsiCandidate(`c-${proj}-promoted`)?.prePromoteCommit, "abcdef1234567890abcdef1234567890abcdef12");
+      assert.equal(store.getRsiCandidate(`c-${proj}-rolled`)?.status, "rolled_back");
+      assert.equal(store.getRsiCandidate(`c-${proj}-rolled`)?.prePromoteCommit, "abcdef1234567890abcdef1234567890abcdef12");
+    }
+  });
+
+  it("enforces holdoutMetricsSpec anti-leakage and holdout-only ratchet specs in ui/contracts.js (50e0afec)", () => {
+    assert.ok(FORBIDDEN_PUBLIC_HOLDOUT_KEYS.includes("holdoutMetricsSpec"));
+
+    const holdoutOnlySpec = {
+      holdoutCmd: "node secret_holdout.mjs",
+      holdoutMetricsSpec: { hidden_acc: { baseline: 90, op: ">=" } },
+    };
+    assert.equal(validateRatchetSpec(holdoutOnlySpec, { allowHoldout: true }).ok, true);
+    assert.equal(validateRatchetSpec(holdoutOnlySpec, { allowHoldout: false }).ok, false);
+
+    const holdoutSpecOnlyMetrics = {
+      holdoutMetricsSpec: [{ name: "hidden_acc", baseline: 90, op: ">=" }],
+    };
+    assert.equal(validateRatchetSpec(holdoutSpecOnlyMetrics, { allowHoldout: true }).ok, true);
+    assert.equal(validateRatchetSpec(holdoutSpecOnlyMetrics, { allowHoldout: false }).ok, false);
+
+    // toPublicRatchetSpec strips holdoutMetricsSpec & sets holdoutConfigured: true
+    const pub = toPublicRatchetSpec(holdoutSpecOnlyMetrics);
+    assert.equal(pub.holdoutMetricsSpec, undefined);
+    assert.equal(pub.holdoutConfigured, true);
+    assert.equal(validateRatchetSpec(pub, { allowHoldout: false }).ok, true);
+
+    // Empty public metrics without holdout still fails closed
+    assert.equal(validateRatchetSpec({ metrics: [] }, { allowHoldout: true }).ok, false);
+    assert.equal(validateRatchetSpec({}, { allowHoldout: false }).ok, false);
+
+    // Nested spec object leaking holdoutMetricsSpec fails both validateRatchetSpec and validateRatchetResult
+    assert.equal(
+      validateRatchetSpec(
+        { metrics: [{ name: "p", baseline: 1 }], spec: { holdoutMetricsSpec: { secret: 1 } } },
+        { allowHoldout: false },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateRatchetResult({
+        ok: true,
+        exitCode: 0,
+        metrics: { p: 1 },
+        baseline: { p: 1 },
+        deltas: { p: 0 },
+        violations: [],
+        holdoutMetricsSpec: { secret: 1 },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRatchetResult({
+        ok: true,
+        exitCode: 0,
+        metrics: { p: 1 },
+        baseline: { p: 1 },
+        deltas: { p: 0 },
+        violations: [],
+        spec: { holdoutMetricsSpec: { secret: 1 } },
+      }).ok,
+      false,
+    );
+  });
+
+  it("wires Evolution Studio benchmark route, live Test & audit, ephemeral HMAC audit drawer, and RSI SSE refresh (a47cfb51)", async () => {
+    const prevDoc = globalThis.document;
+    const doc = createMockDom();
+    globalThis.document = doc;
+    cleanupFns.push(() => {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    });
+
+    const sessionStoreMap = new Map();
+    const localStoreMap = new Map();
+    const makeStoreShim = (m) => ({
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, String(v)),
+      removeItem: (k) => m.delete(k),
+    });
+
+    const calls = [];
+    let benchmarkShouldFail = false;
+    let overviewLoads = 0;
+    const challengeToken = "v1.cid-1.nonce-1.mac-secret-token";
+    const pendingCandidate = {
+      id: "cand-ui-1",
+      category: "routing-efficiency",
+      targetRepo: "overdrive",
+      tier: "self_sandbox",
+      title: "Upgrade routing",
+      rationale: "Improve offload",
+      evidenceRefs: ["bench:100"],
+      status: "evaluated_pending_audit",
+      baselineScore: 100,
+      candidateScore: 100,
+      regressions: 0,
+      touchesHarness: false,
+      proposer: { family: "google", modelId: "gemini-4-carbon" },
+      audit: { verdict: "pending_audit", auditKind: "deterministic_local_gate", modelExecuted: false },
+      metadata: { verifiedCommitSha: "a".repeat(40), verifiedDiffSha256: "b".repeat(64) },
+    };
+
+    const store = createStudioStore({
+      doc,
+      token: "studio-tok",
+      storage: makeStoreShim(sessionStoreMap),
+      localStorage: makeStoreShim(localStoreMap),
+      EventSourceImpl: null,
+      fetchImpl: async (url, init = {}) => {
+        const body = init.body ? JSON.parse(init.body) : null;
+        calls.push({ url, method: init.method || "GET", body });
+        if (url === ROUTES.rsiBenchmark()) {
+          if (benchmarkShouldFail) {
+            return { ok: false, status: 500, json: async () => ({ error: "Benchmark crashed" }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              schemaVersion: 1,
+              ok: true,
+              benchmark: {
+                ok: true,
+                score: 100,
+                maxScore: 100,
+                regressions: 0,
+                dimensions: {
+                  partition: { score: 20, maxScore: 20, regressions: 0 },
+                  security: { score: 20, maxScore: 20, regressions: 0 },
+                },
+              },
+            }),
+          };
+        }
+        if (url === ROUTES.rsiCycle()) {
+          if (body?.runCrossFamilyAudit === true) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                readyToPromote: true,
+                candidate: {
+                  ...pendingCandidate,
+                  status: "audited",
+                  audit: { verdict: "approve", modelExecuted: true, auditorFamily: "openai", auditorModel: "gpt-6-astra" },
+                },
+                auditChallenge: null,
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              readyToPromote: false,
+              candidate: pendingCandidate,
+              auditChallenge: {
+                challengeId: "cid-1",
+                token: challengeToken,
+                commitSha: "a".repeat(40),
+                diffSha256: "b".repeat(64),
+                proposerFamily: "google",
+                issuedAt: new Date().toISOString(),
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              },
+            }),
+          };
+        }
+        if (url === ROUTES.rsiAudit("cand-ui-1")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              candidate: {
+                ...pendingCandidate,
+                status: "audited",
+                audit: { verdict: "approve", modelExecuted: true, auditorFamily: body.auditorFamily, auditorModel: body.auditorModel },
+              },
+            }),
+          };
+        }
+        if (url === ROUTES.rsiOverview()) {
+          overviewLoads += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ schemaVersion: 1, ok: true, digest: null, benchmark: null, candidates: [pendingCandidate] }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ missions: [], activeMission: null }) };
+      },
+    });
+    cleanupFns.push(() => store.destroy());
+
+    // 1. Run benchmark calls POST /api/rsi/benchmark & surfaces failures without HTTP 400 masking
+    await store.runRsiBenchmark();
+    assert.ok(calls.some((c) => c.url === ROUTES.rsiBenchmark() && c.method === "POST"));
+    assert.equal(store.getState().rsi.overview.benchmark.score, 100);
+
+    benchmarkShouldFail = true;
+    await store.runRsiBenchmark();
+    assert.equal(store.getState().rsi.error, "Benchmark crashed");
+    assert.ok(store.getState().toasts.some((t) => t.tone === "bad" && t.message.includes("Benchmark crashed")));
+
+    // 2. Test upgrade captures auditChallenge ONLY in ephemeral memory (never storage/state JSON/DOM)
+    await store.runRsiCycle("cand-ui-1");
+    assert.equal(store.hasAuditChallenge("cand-ui-1"), true);
+    assert.equal(JSON.stringify([...sessionStoreMap.entries()]).includes(challengeToken), false);
+    assert.equal(JSON.stringify([...localStoreMap.entries()]).includes(challengeToken), false);
+    assert.equal(JSON.stringify(store.getState()).includes(challengeToken), false);
+
+    // 3. Pure-DOM audit drawer renders read-only challenge fields, validates client-side, and submits modelExecuted:true
+    store.openRsiAuditDrawer("cand-ui-1");
+    const host = h("div");
+    doc.body.appendChild(host);
+    let submittedPayload = null;
+    renderRsiView({
+      container: host,
+      rsi: store.getState().rsi,
+      onSubmitAudit: (cid, receipt) => {
+        submittedPayload = { cid, receipt };
+        void store.submitRsiAudit(cid, receipt);
+      },
+    });
+    const drawer = host.querySelector("[data-rsi-audit-drawer]");
+    assert.ok(drawer, "audit drawer should render for evaluated_pending_audit");
+    assert.equal(drawer.textContent.includes(challengeToken), false, "raw challengeToken must never appear in DOM");
+    assert.equal(drawer.querySelector("[data-audit-commit-sha]").textContent, "a".repeat(40));
+    assert.equal(drawer.querySelector("[data-audit-diff-sha256]").textContent, "b".repeat(64));
+    assert.equal(drawer.querySelector("[data-audit-proposer-family]").textContent, "google");
+
+    // Client-side validation rejects same-family, empty model, invalid hex digest
+    assert.equal(
+      validateAuditReceiptDraft({ auditorFamily: "google", auditorModel: "gemini-4-carbon", verdict: "approve", rawOutputDigest: "a".repeat(64) }, "google").ok,
+      false,
+    );
+    assert.equal(
+      validateAuditReceiptDraft({ auditorFamily: "openai", auditorModel: "gpt-6-astra", verdict: "approve", rawOutputDigest: "not-hex" }, "google").ok,
+      false,
+    );
+
+    // Valid drawer submission posts challengeToken + modelExecuted:true and clears ephemeral token
+    const famInput = drawer.querySelector('[data-audit-field="auditorFamily"]');
+    const modInput = drawer.querySelector('[data-audit-field="auditorModel"]');
+    const digInput = drawer.querySelector('[data-audit-field="rawOutputDigest"]');
+    famInput.value = "openai";
+    famInput.dispatchEvent({ type: "input", target: famInput });
+    modInput.value = "gpt-6-astra";
+    modInput.dispatchEvent({ type: "input", target: modInput });
+    digInput.value = "c".repeat(64);
+    digInput.dispatchEvent({ type: "input", target: digInput });
+    drawer.querySelector('[data-action="rsi-submit-audit"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.ok(submittedPayload);
+    const auditReq = calls.find((c) => c.url === ROUTES.rsiAudit("cand-ui-1"));
+    assert.ok(auditReq);
+    assert.equal(auditReq.body.modelExecuted, true);
+    assert.equal(auditReq.body.challengeToken, challengeToken);
+    assert.equal(auditReq.body.commitSha, "a".repeat(40));
+    assert.equal(auditReq.body.diffSha256, "b".repeat(64));
+    assert.equal(store.hasAuditChallenge("cand-ui-1"), false, "consumed challenge must be cleared from memory");
+    assert.equal(store.getState().rsi.overview.candidates[0].status, "audited");
+
+    // 4. Missing/expired challenge disables submit & offers recovery buttons
+    renderRsiView({
+      container: host,
+      rsi: {
+        loading: false,
+        error: null,
+        overview: { digest: null, benchmark: null, candidates: [pendingCandidate] },
+        auditDrawerCandidateId: "cand-ui-1",
+        auditChallenges: {},
+      },
+    });
+    assert.ok(host.querySelector("[data-rsi-challenge-missing]"));
+    assert.equal(host.querySelector('[data-action="rsi-submit-audit"]').disabled, true);
+    assert.ok(host.querySelector('[data-action="rsi-retest-challenge"]'));
+    assert.ok(host.querySelector('[data-action="rsi-live-audit"]'));
+
+    // 5. Test & audit action sends runCrossFamilyAudit: true
+    await store.runRsiCycle("cand-ui-1", { runCrossFamilyAudit: true });
+    assert.ok(calls.some((c) => c.url === ROUTES.rsiCycle() && c.body?.runCrossFamilyAudit === true));
+
+    // 6. RSI SSE events trigger debounced loadRsiOverview
+    store.setView("rsi");
+    const loadsBeforeSse = overviewLoads;
+    store.handleSsePayload({ type: "rsi_evaluated", seq: 101, payload: { candidateId: "cand-ui-1" } });
+    store.handleSsePayload({ type: "rsi_promoted", seq: 102, payload: { candidateId: "cand-ui-1" } });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(overviewLoads > loadsBeforeSse, "RSI SSE events must refresh RSI overview automatically");
   });
 });

@@ -466,7 +466,7 @@ export function createStudioStore(options = {}) {
     inspectionData: null,
     diffLoading: false,
     diffError: null,
-    rsi: { loading: false, error: null, overview: null },
+    rsi: { loading: false, error: null, overview: null, auditDrawerCandidateId: null, auditChallenges: {} },
     busy: false,
     lastError: null,
     ...(options.initial || {}),
@@ -474,6 +474,7 @@ export function createStudioStore(options = {}) {
 
   let sseSource = null;
   let sseRefreshTimer = null;
+  let rsiSseRefreshTimer = null;
   let sseRefreshDeferred = false;
   let destroyed = false;
   let refreshGen = 0;
@@ -481,6 +482,57 @@ export function createStudioStore(options = {}) {
   let detailGen = 0;
   const toastTimers = new Map();
   let toastSeq = 0;
+  // Ephemeral in-memory single-use HMAC challenges keyed by candidateId.
+  // Never persisted to localStorage/sessionStorage or exposed in DOM attributes.
+  const auditChallenges = new Map();
+  const RSI_SSE_EVENTS = new Set(["rsi_scanned", "rsi_evaluated", "rsi_promoted", "rsi_rolled_back"]);
+
+  function isChallengeLive(entry) {
+    if (!entry || typeof entry !== "object" || typeof entry.token !== "string" || !entry.token.trim()) {
+      return false;
+    }
+    const expMs = Date.parse(entry.expiresAt || "");
+    return Number.isFinite(expMs) && Date.now() <= expMs;
+  }
+
+  function pruneAndProjectAuditChallenges(candidates = null) {
+    const statusById = Array.isArray(candidates) ? new Map(candidates.map((c) => [c.id, c.status])) : null;
+    const projected = {};
+    for (const [cid, entry] of [...auditChallenges.entries()]) {
+      if (!isChallengeLive(entry)) {
+        auditChallenges.delete(cid);
+        continue;
+      }
+      if (statusById && statusById.has(cid) && statusById.get(cid) !== "evaluated_pending_audit") {
+        auditChallenges.delete(cid);
+        continue;
+      }
+      projected[cid] = {
+        hasToken: true,
+        challengeId: entry.challengeId || null,
+        commitSha: entry.commitSha || null,
+        diffSha256: entry.diffSha256 || null,
+        proposerFamily: entry.proposerFamily || null,
+        issuedAt: entry.issuedAt || null,
+        expiresAt: entry.expiresAt || null,
+      };
+    }
+    return projected;
+  }
+
+  function getActiveAuditChallenge(candidateId) {
+    const entry = auditChallenges.get(candidateId);
+    if (!entry) return null;
+    if (!isChallengeLive(entry)) {
+      auditChallenges.delete(candidateId);
+      return null;
+    }
+    return entry;
+  }
+
+  function hasAuditChallenge(candidateId) {
+    return Boolean(getActiveAuditChallenge(candidateId));
+  }
 
   function toast(message, tone = "info", { durationMs = 4200 } = {}) {
     const id = `toast-${++toastSeq}`;
@@ -572,6 +624,7 @@ export function createStudioStore(options = {}) {
     cleanupMission: (missionId) => request("POST", ROUTES.missionAction(missionId, "cleanup"), {}),
     integrateMission: (missionId, body = {}) => request("POST", ROUTES.missionIntegrate(missionId), body),
     getRsiOverview: () => request("GET", ROUTES.rsiOverview(), undefined, { silent: true }),
+    runRsiBenchmark: (body = {}) => request("POST", ROUTES.rsiBenchmark(), body),
     scanRsi: (body = {}) => request("POST", ROUTES.rsiScan(), body),
     runRsiCycle: (candidateId = null, body = {}) =>
       request("POST", ROUTES.rsiCycle(), { ...(candidateId ? { candidateId } : {}), ...body }),
@@ -813,6 +866,17 @@ export function createStudioStore(options = {}) {
         });
       }
     }
+    const evType = String(raw.type || raw.kind || norm?.type || "");
+    if (RSI_SSE_EVENTS.has(evType)) {
+      const latest = baseStore.getState();
+      if (latest.activeView === "rsi" || latest.rsi?.overview) {
+        if (rsiSseRefreshTimer) clearTimeout(rsiSseRefreshTimer);
+        rsiSseRefreshTimer = setTimeout(() => {
+          rsiSseRefreshTimer = null;
+          if (!destroyed) void loadRsiOverview({ quiet: true });
+        }, 60);
+      }
+    }
     if (sseRefreshTimer) clearTimeout(sseRefreshTimer);
     sseRefreshTimer = setTimeout(() => {
       sseRefreshTimer = null;
@@ -846,6 +910,10 @@ export function createStudioStore(options = {}) {
     if (sseRefreshTimer) {
       clearTimeout(sseRefreshTimer);
       sseRefreshTimer = null;
+    }
+    if (rsiSseRefreshTimer) {
+      clearTimeout(rsiSseRefreshTimer);
+      rsiSseRefreshTimer = null;
     }
     sseRefreshDeferred = false;
     if (sseSource) {
@@ -1128,7 +1196,22 @@ export function createStudioStore(options = {}) {
         baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: false, error: null } }));
         return null;
       }
-      baseStore.dispatch({ rsi: { loading: false, error: null, overview: data } });
+      const projectedChallenges = pruneAndProjectAuditChallenges(data.candidates);
+      baseStore.dispatch((s) => {
+        const openId = s.rsi?.auditDrawerCandidateId || null;
+        const openCand = openId && Array.isArray(data.candidates) ? data.candidates.find((c) => c.id === openId) : null;
+        const keepOpen = openId && (!openCand || openCand.status === "evaluated_pending_audit");
+        return {
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: null,
+            overview: data,
+            auditDrawerCandidateId: keepOpen ? openId : null,
+            auditChallenges: projectedChallenges,
+          },
+        };
+      });
       return data;
     } catch (e) {
       if (destroyed) return null;
@@ -1145,16 +1228,45 @@ export function createStudioStore(options = {}) {
     }
   }
 
+  async function runRsiBenchmark(body = {}) {
+    baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: true, error: null } }));
+    try {
+      const res = await api.runRsiBenchmark(body);
+      if (destroyed) return null;
+      baseStore.dispatch((s) => ({
+        rsi: {
+          ...s.rsi,
+          loading: false,
+          error: null,
+          overview: mergeRsiResult(s.rsi?.overview, res),
+          auditChallenges: pruneAndProjectAuditChallenges(s.rsi?.overview?.candidates),
+        },
+      }));
+      toast("Golden quality checks finished", res?.benchmark?.ok === false ? "warn" : "ok");
+      return res;
+    } catch (e) {
+      if (!destroyed) {
+        const msg = String(e?.message || e);
+        baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: false, error: msg } }));
+        toast(msg, "bad");
+      }
+      return null;
+    }
+  }
+
   async function scanRsi() {
     baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: true, error: null } }));
     try {
       const res = await api.scanRsi({});
       if (destroyed) return null;
+      const projectedChallenges = pruneAndProjectAuditChallenges(res?.candidates);
       baseStore.dispatch((s) => ({
         rsi: {
+          ...s.rsi,
           loading: false,
           error: null,
           overview: mergeRsiResult(s.rsi?.overview, res),
+          auditChallenges: projectedChallenges,
         },
       }));
       toast("Sessions scanned for improvements", "ok");
@@ -1169,24 +1281,48 @@ export function createStudioStore(options = {}) {
     }
   }
 
-  async function runRsiCycle(candidateId = null) {
+  async function runRsiCycle(candidateId = null, opts = {}) {
     baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: true, error: null } }));
     try {
-      const res = await api.runRsiCycle(candidateId);
+      const res = await api.runRsiCycle(candidateId, opts);
       if (destroyed) return null;
-      baseStore.dispatch((s) => ({
-        rsi: {
-          loading: false,
-          error: null,
-          overview: mergeRsiResult(s.rsi?.overview, res),
-        },
-      }));
+      const resolvedId = res?.candidate?.id || candidateId;
+      if (resolvedId) {
+        if (res?.candidate?.status === "evaluated_pending_audit" && isChallengeLive(res?.auditChallenge)) {
+          auditChallenges.set(resolvedId, { ...res.auditChallenge });
+        } else {
+          auditChallenges.delete(resolvedId);
+        }
+      }
+      baseStore.dispatch((s) => {
+        const nextOverview = mergeRsiResult(s.rsi?.overview, res);
+        const projectedChallenges = pruneAndProjectAuditChallenges(nextOverview.candidates);
+        const nextDrawer =
+          s.rsi?.auditDrawerCandidateId === resolvedId && res?.candidate?.status !== "evaluated_pending_audit"
+            ? null
+            : s.rsi?.auditDrawerCandidateId || null;
+        return {
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: null,
+            overview: nextOverview,
+            auditDrawerCandidateId: nextDrawer,
+            auditChallenges: projectedChallenges,
+          },
+        };
+      });
       if (res?.candidate) {
         const regs = res.candidate.regressions ?? 0;
-        toast(
-          regs > 0 ? `Sandbox test finished with ${regs} regression(s)` : "Sandbox upgrade test passed",
-          regs > 0 ? "warn" : "ok",
-        );
+        if (res.candidate.status === "audited") {
+          toast("Cross-family audit approved; ready to apply", "ok");
+        } else if (res.candidate.status === "evaluated_pending_audit") {
+          toast("Sandbox test passed; awaiting cross-family audit", "ok");
+        } else if (regs > 0) {
+          toast(`Sandbox test finished with ${regs} regression(s)`, "warn");
+        } else {
+          toast("Sandbox upgrade test blocked", "warn");
+        }
       } else {
         toast("Golden quality checks finished", res?.benchmark?.ok === false ? "warn" : "ok");
       }
@@ -1194,14 +1330,112 @@ export function createStudioStore(options = {}) {
     } catch (e) {
       if (!destroyed) {
         const msg = String(e?.message || e);
-        if (!candidateId && /candidate|404|400/i.test(msg)) {
-          const refreshed = await loadRsiOverview({ quiet: false });
-          if (refreshed?.benchmark) {
-            toast("Golden quality checks refreshed", "ok");
-            return refreshed;
-          }
+        baseStore.dispatch((s) => ({
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: msg,
+            auditChallenges: pruneAndProjectAuditChallenges(s.rsi?.overview?.candidates),
+          },
+        }));
+        toast(msg, "bad");
+      }
+      return null;
+    }
+  }
+
+  function openRsiAuditDrawer(candidateId) {
+    const projected = pruneAndProjectAuditChallenges(baseStore.getState().rsi?.overview?.candidates);
+    baseStore.dispatch((s) => ({
+      rsi: {
+        ...s.rsi,
+        error: null,
+        auditDrawerCandidateId: candidateId || null,
+        auditChallenges: projected,
+      },
+    }));
+  }
+
+  function closeRsiAuditDrawer() {
+    baseStore.dispatch((s) => ({
+      rsi: {
+        ...s.rsi,
+        auditDrawerCandidateId: null,
+      },
+    }));
+  }
+
+  async function submitRsiAudit(candidateId, receipt = {}) {
+    if (!candidateId) return null;
+    const activeChallenge = getActiveAuditChallenge(candidateId);
+    const challengeToken = receipt.challengeToken || activeChallenge?.token || null;
+    const commitSha = receipt.commitSha || activeChallenge?.commitSha || null;
+    const diffSha256 = receipt.diffSha256 || activeChallenge?.diffSha256 || null;
+
+    if (!challengeToken || !commitSha || !diffSha256) {
+      const msg = "No valid in-memory audit challenge exists for this candidate. Re-test to issue a fresh challenge.";
+      const projected = pruneAndProjectAuditChallenges(baseStore.getState().rsi?.overview?.candidates);
+      baseStore.dispatch((s) => ({
+        rsi: {
+          ...s.rsi,
+          loading: false,
+          error: msg,
+          auditChallenges: projected,
+        },
+      }));
+      toast(msg, "bad");
+      return null;
+    }
+
+    baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: true, error: null } }));
+    try {
+      const payload = {
+        auditorFamily: String(receipt.auditorFamily || "").trim(),
+        auditorModel: String(receipt.auditorModel || "").trim(),
+        verdict: String(receipt.verdict || "").trim().toLowerCase(),
+        rawOutputDigest: String(receipt.rawOutputDigest || "").trim(),
+        ...(receipt.receiptRef ? { receiptRef: String(receipt.receiptRef).trim() } : {}),
+        ...(receipt.notes ? { notes: String(receipt.notes).trim() } : {}),
+        modelExecuted: true,
+        challengeToken,
+        commitSha,
+        diffSha256,
+      };
+      const res = await api.submitRsiAudit(candidateId, payload);
+      if (destroyed) return null;
+      auditChallenges.delete(candidateId);
+      baseStore.dispatch((s) => {
+        const nextOverview = mergeRsiResult(s.rsi?.overview, res);
+        return {
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: null,
+            overview: nextOverview,
+            auditDrawerCandidateId: null,
+            auditChallenges: pruneAndProjectAuditChallenges(nextOverview.candidates),
+          },
+        };
+      });
+      toast(
+        res?.candidate?.status === "audited" ? "Cross-family audit receipt accepted" : "Cross-family audit rejected candidate",
+        res?.candidate?.status === "audited" ? "ok" : "warn",
+      );
+      return res;
+    } catch (e) {
+      if (!destroyed) {
+        const msg = String(e?.message || e);
+        if (/consumed|expired|replayed|No active audit challenge/i.test(msg)) {
+          auditChallenges.delete(candidateId);
         }
-        baseStore.dispatch((s) => ({ rsi: { ...s.rsi, loading: false, error: msg } }));
+        baseStore.dispatch((s) => ({
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: msg,
+            auditChallenges: pruneAndProjectAuditChallenges(s.rsi?.overview?.candidates),
+          },
+        }));
         toast(msg, "bad");
       }
       return null;
@@ -1213,13 +1447,19 @@ export function createStudioStore(options = {}) {
     try {
       const res = await api.promoteRsi(id, { humanApproved: true });
       if (destroyed) return null;
-      baseStore.dispatch((s) => ({
-        rsi: {
-          loading: false,
-          error: null,
-          overview: mergeRsiResult(s.rsi?.overview, res),
-        },
-      }));
+      auditChallenges.delete(id);
+      baseStore.dispatch((s) => {
+        const nextOverview = mergeRsiResult(s.rsi?.overview, res);
+        return {
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: null,
+            overview: nextOverview,
+            auditChallenges: pruneAndProjectAuditChallenges(nextOverview.candidates),
+          },
+        };
+      });
       toast("Upgrade applied", "ok");
       return res;
     } catch (e) {
@@ -1237,13 +1477,19 @@ export function createStudioStore(options = {}) {
     try {
       const res = await api.rollbackRsi(id);
       if (destroyed) return null;
-      baseStore.dispatch((s) => ({
-        rsi: {
-          loading: false,
-          error: null,
-          overview: mergeRsiResult(s.rsi?.overview, res),
-        },
-      }));
+      auditChallenges.delete(id);
+      baseStore.dispatch((s) => {
+        const nextOverview = mergeRsiResult(s.rsi?.overview, res);
+        return {
+          rsi: {
+            ...s.rsi,
+            loading: false,
+            error: null,
+            overview: nextOverview,
+            auditChallenges: pruneAndProjectAuditChallenges(nextOverview.candidates),
+          },
+        };
+      });
       toast("Upgrade undone", "info");
       return res;
     } catch (e) {
@@ -1275,6 +1521,7 @@ export function createStudioStore(options = {}) {
   function destroy() {
     destroyed = true;
     disconnectSse();
+    auditChallenges.clear();
     for (const timer of toastTimers.values()) clearTimeout(timer);
     toastTimers.clear();
   }
@@ -1314,8 +1561,13 @@ export function createStudioStore(options = {}) {
     confirmArmedAction,
     seedShowcase,
     loadRsiOverview,
+    runRsiBenchmark,
     scanRsi,
     runRsiCycle,
+    openRsiAuditDrawer,
+    closeRsiAuditDrawer,
+    submitRsiAudit,
+    hasAuditChallenge,
     promoteRsi,
     rollbackRsi,
     integrateMission,
