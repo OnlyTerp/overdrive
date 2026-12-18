@@ -15,6 +15,8 @@ import { SCHEMA_VERSION } from "./ui-contracts.mjs";
 
 export const SEED_CONTEXT_MAX_BYTES = 500_000;
 const DEFAULT_SEED_TARGET_BYTES = 480_000;
+export const TOURNAMENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
+const MAX_REQUEST_ID_CONFLICT_RETRIES = 4;
 export const TERMINAL_STATES = new Set([
   "completed",
   "limited",
@@ -37,6 +39,7 @@ export const POD_TOURNAMENT_DDL = `
     plan_json TEXT NOT NULL,
     pass1_sessions_json TEXT NOT NULL DEFAULT '[]',
     pass2_session_id TEXT,
+    pass2_meta_json TEXT,
     merged_seed_path TEXT,
     divergence_summary_json TEXT,
     topology_json TEXT,
@@ -50,10 +53,52 @@ function iso() {
   return new Date().toISOString();
 }
 
-function httpError(status, message) {
+function httpError(status, message, extra = {}) {
   const err = new Error(message);
   err.status = status;
+  Object.assign(err, extra);
   return err;
+}
+
+/** Validate a tournamentId strictly so Pass 2 seed paths can never escape store.dataDir/tournaments. */
+export function assertValidTournamentId(rawId) {
+  if (typeof rawId !== "string" || !TOURNAMENT_ID_RE.test(rawId)) {
+    throw httpError(
+      400,
+      `INVALID_TOURNAMENT_ID: tournamentId must match ${TOURNAMENT_ID_RE} (letters, digits, "-", "_"; no path separators or ".."); got ${JSON.stringify(rawId)}.`,
+      { code: "INVALID_TOURNAMENT_ID" },
+    );
+  }
+  return rawId;
+}
+
+function resolveContainedSeedPath(dataDir, tournamentId) {
+  const safeId = assertValidTournamentId(tournamentId);
+  const seedDir = path.resolve(dataDir, "tournaments");
+  const seedPath = path.resolve(seedDir, `${safeId}-pass2-seed.md`);
+  const rel = path.relative(seedDir, seedPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || rel.includes(path.sep) || rel.includes("/")) {
+    throw httpError(400, `INVALID_TOURNAMENT_ID: resolved Pass 2 seed path escapes tournaments directory.`, {
+      code: "INVALID_TOURNAMENT_ID",
+    });
+  }
+  return { seedDir, seedPath };
+}
+
+function isTerminalFailureStatus(status) {
+  const norm = String(status || "").trim().toLowerCase();
+  return FAILED_STATES.has(norm) || norm === "error";
+}
+
+function buildPhaseRequestId(tournamentId, phaseKey, attempt = 1) {
+  const n = Math.max(1, Math.trunc(Number(attempt) || 1));
+  return n === 1 ? `${tournamentId}:${phaseKey}` : `${tournamentId}:${phaseKey}:attempt-${n}`;
+}
+
+function pushUniqueSessionId(list, sessionId) {
+  const out = Array.isArray(list) ? [...list] : [];
+  if (sessionId && !out.includes(sessionId)) out.push(sessionId);
+  return out;
 }
 
 function sleep(ms) {
@@ -265,7 +310,36 @@ async function startAdhdSession(originUrl, payload, { fetchImpl, timeoutMs }) {
   if (!sessionId || typeof sessionId !== "string") {
     throw httpError(502, `ADHD POST /api/runtime/start did not return a sessionId: ${JSON.stringify(json).slice(0, 240)}`);
   }
-  return sessionId;
+  const initialState = String(json?.run?.state || json?.state || "").trim().toLowerCase() || null;
+  return { sessionId, initialState };
+}
+
+async function startAdhdSessionWithRetry(
+  originUrl,
+  { tournamentId, phaseKey, startAttempt = 1, goal, context, contextFile, configuration, onAttempt },
+  { fetchImpl, timeoutMs },
+) {
+  let attempt = Math.max(1, Math.trunc(Number(startAttempt) || 1));
+  for (let tries = 0; tries <= MAX_REQUEST_ID_CONFLICT_RETRIES; tries += 1) {
+    const requestId = buildPhaseRequestId(tournamentId, phaseKey, attempt);
+    if (typeof onAttempt === "function") onAttempt({ attempt, requestId });
+    try {
+      const started = await startAdhdSession(
+        originUrl,
+        { requestId, goal, context, contextFile, configuration },
+        { fetchImpl, timeoutMs },
+      );
+      return { ...started, attempt, requestId };
+    } catch (err) {
+      const isConflict = err?.status === 409 || /request\s*id.*conflict|duplicate.*request\s*id/i.test(String(err?.message || ""));
+      if (isConflict && tries < MAX_REQUEST_ID_CONFLICT_RETRIES) {
+        attempt += 1;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw httpError(409, `ADHD requestId conflict persisted for "${tournamentId}:${phaseKey}" after retries.`);
 }
 
 async function pollAdhdSessionUntilDone(originUrl, sessionId, { fetchImpl, pollIntervalMs, timeoutMs }) {
@@ -285,6 +359,7 @@ async function pollAdhdSessionUntilDone(originUrl, sessionId, { fetchImpl, pollI
         throw httpError(
           502,
           `ADHD session "${sessionId}" ended with state "${state}": ${String(json?.run?.detail || json?.error || json?.detail || "")}`,
+          { adhdTerminalFailed: true, adhdState: state, adhdSessionId: sessionId },
         );
       }
       return json;
@@ -352,8 +427,14 @@ export async function runPodTournament(
     throw httpError(400, err.message);
   }
 
-  const existing = tournamentId ? store.getPodTournament(tournamentId) : null;
-  const id = existing?.id || tournamentId || `pod-run-${randomUUID().slice(0, 12)}`;
+  let validatedTournamentId = null;
+  if (tournamentId !== null && tournamentId !== undefined) {
+    validatedTournamentId = assertValidTournamentId(tournamentId);
+  }
+
+  const existing = validatedTournamentId ? store.getPodTournament(validatedTournamentId) : null;
+  const isResume = Boolean(existing);
+  const id = assertValidTournamentId(existing?.id || validatedTournamentId || `pod-run-${randomUUID().slice(0, 12)}`);
   const plan =
     existing?.plan ||
     planPodTournament({
@@ -367,7 +448,10 @@ export async function runPodTournament(
 
   const now = iso();
   const state = existing
-    ? { ...existing }
+    ? {
+        ...existing,
+        pass2Meta: existing.pass2Meta && typeof existing.pass2Meta === "object" ? { ...existing.pass2Meta } : null,
+      }
     : {
         id,
         goal: plan.goal,
@@ -377,6 +461,7 @@ export async function runPodTournament(
         plan,
         pass1Sessions: [],
         pass2SessionId: null,
+        pass2Meta: null,
         mergedSeedPath: null,
         divergenceSummary: null,
         topology: null,
@@ -397,41 +482,123 @@ export async function runPodTournament(
   const safePoll = Math.max(5, Math.trunc(Number(pollIntervalMs) || 500));
   const safeTimeout = Math.max(1000, Math.trunc(Number(timeoutMs) || 120_000));
 
+  const serializePass1 = (map) =>
+    [...map.values()].map(({ _freshThisRun, _reusedPreexisting, ...clean }) => clean);
+
+  const launchPass1Pod = async (pod, pass1ByPodId, { startAttempt, priorRec = null } = {}) => {
+    const podGoal = pod.goal || `${plan.goal} [Pod ${pod.podId}: ${pod.focus}]`;
+    const podContext =
+      pod.seedContext ||
+      [String(plan.contextSummary ?? contextSummary ?? "").trim(), pod.roleSummary || `Pod ${pod.podId} Focus Lens: ${pod.focus}`]
+        .filter(Boolean)
+        .join("\n\n");
+    const priorFailed = pushUniqueSessionId(
+      priorRec?.failedSessionIds,
+      priorRec?.sessionId && isTerminalFailureStatus(priorRec?.status) ? priorRec.sessionId : null,
+    );
+    const rec = {
+      podId: pod.podId,
+      focus: pod.focus,
+      sessionId: null,
+      requestId: buildPhaseRequestId(id, pod.podId, startAttempt),
+      attempt: startAttempt,
+      status: "launching",
+      ...(priorFailed.length ? { failedSessionIds: priorFailed } : {}),
+      _freshThisRun: true,
+      _reusedPreexisting: false,
+    };
+    pass1ByPodId.set(pod.podId, rec);
+    persist({ pass1Sessions: serializePass1(pass1ByPodId), status: "running_pass1" });
+
+    const started = await startAdhdSessionWithRetry(
+      originUrl,
+      {
+        tournamentId: id,
+        phaseKey: pod.podId,
+        startAttempt,
+        goal: podGoal,
+        context: podContext,
+        configuration: pod.configuration,
+        onAttempt: ({ attempt, requestId }) => {
+          rec.attempt = attempt;
+          rec.requestId = requestId;
+          rec.status = "launching";
+          persist({ pass1Sessions: serializePass1(pass1ByPodId), status: "running_pass1" });
+        },
+      },
+      { fetchImpl, timeoutMs: safeTimeout },
+    );
+
+    rec.sessionId = started.sessionId;
+    rec.attempt = started.attempt;
+    rec.requestId = started.requestId;
+    rec.status = "running";
+    delete rec.error;
+    // If mid-launch recovery got back an idempotent session that already ended in a failed state, mark recoverable once.
+    if (priorRec?.status === "launching" && started.attempt === startAttempt) {
+      rec._reusedPreexisting = true;
+    }
+    persist({ pass1Sessions: serializePass1(pass1ByPodId), status: "running_pass1" });
+    return rec;
+  };
+
   try {
-    // Pass 1: launch any unstarted pods, resuming existing sessionIds on restart.
-    const pass1ByPodId = new Map((state.pass1Sessions || []).map((s) => [s.podId, s]));
+    // Pass 1: launch unstarted, mid-launch-crashed, or previously failed pods; reuse healthy sessions on restart.
+    const pass1ByPodId = new Map(
+      (state.pass1Sessions || []).map((s) => [
+        s.podId,
+        {
+          ...s,
+          attempt: Math.max(1, Math.trunc(Number(s.attempt) || 1)),
+          _freshThisRun: false,
+          _reusedPreexisting: Boolean(s.sessionId && !isTerminalFailureStatus(s.status)),
+        },
+      ]),
+    );
     for (const pod of plan.pass1Pods) {
-      if (!pass1ByPodId.has(pod.podId)) {
-        const podGoal = pod.goal || `${plan.goal} [Pod ${pod.podId}: ${pod.focus}]`;
-        const podContext =
-          pod.seedContext ||
-          [String(contextSummary || "").trim(), pod.roleSummary || `Pod ${pod.podId} Focus Lens: ${pod.focus}`]
-            .filter(Boolean)
-            .join("\n\n");
-        const sessionId = await startAdhdSession(
-          originUrl,
-          {
-            requestId: `${id}:${pod.podId}`,
-            goal: podGoal,
-            context: podContext,
-            configuration: pod.configuration,
-          },
-          { fetchImpl, timeoutMs: safeTimeout },
-        );
-        pass1ByPodId.set(pod.podId, { podId: pod.podId, focus: pod.focus, sessionId, status: "running" });
-        persist({ pass1Sessions: [...pass1ByPodId.values()], status: "running_pass1" });
+      const existingRec = pass1ByPodId.get(pod.podId);
+      if (!existingRec) {
+        await launchPass1Pod(pod, pass1ByPodId, { startAttempt: 1 });
+      } else if (isTerminalFailureStatus(existingRec.status)) {
+        const nextAttempt = (existingRec.attempt || 1) + 1;
+        await launchPass1Pod(pod, pass1ByPodId, { startAttempt: nextAttempt, priorRec: existingRec });
+      } else if (!existingRec.sessionId || existingRec.status === "launching") {
+        // Mid-launch crash recovery: retry idempotently at same attempt; 409 Conflict auto-bumps to a fresh requestId.
+        const resumeAttempt = Math.max(1, existingRec.attempt || 1);
+        await launchPass1Pod(pod, pass1ByPodId, { startAttempt: resumeAttempt, priorRec: existingRec });
       }
     }
 
     // Poll Pass 1 sessions to completion and fetch full documents.
+    // On resume, if a pre-existing running session died in ADHD while Overdrive was offline, relaunch ONCE with a fresh requestId.
     const pass1Docs = [];
     for (const pod of plan.pass1Pods) {
-      const rec = pass1ByPodId.get(pod.podId);
-      await pollAdhdSessionUntilDone(originUrl, rec.sessionId, {
-        fetchImpl,
-        pollIntervalMs: safePoll,
-        timeoutMs: safeTimeout,
-      });
+      let rec = pass1ByPodId.get(pod.podId);
+      for (let recovery = 0; recovery <= 1; recovery += 1) {
+        try {
+          await pollAdhdSessionUntilDone(originUrl, rec.sessionId, {
+            fetchImpl,
+            pollIntervalMs: safePoll,
+            timeoutMs: safeTimeout,
+          });
+          break;
+        } catch (err) {
+          const isDead = Boolean(err?.adhdTerminalFailed) || (rec._reusedPreexisting && err?.status === 404);
+          if (isDead) {
+            rec.status = err?.adhdState || "failed";
+            rec.error = String(err?.message || err);
+            rec.failedSessionIds = pushUniqueSessionId(rec.failedSessionIds, rec.sessionId);
+            persist({ pass1Sessions: serializePass1(pass1ByPodId) });
+            if (isResume && rec._reusedPreexisting && recovery === 0) {
+              const nextAttempt = (rec.attempt || 1) + 1;
+              rec = await launchPass1Pod(pod, pass1ByPodId, { startAttempt: nextAttempt, priorRec: rec });
+              rec._reusedPreexisting = false;
+              continue;
+            }
+          }
+          throw err;
+        }
+      }
       const markdown = await fetchAdhdFullDocument(originUrl, rec.sessionId, {
         fetchImpl,
         timeoutMs: safeTimeout,
@@ -439,8 +606,9 @@ export async function runPodTournament(
       });
       rec.status = "completed";
       rec.bytes = Buffer.byteLength(markdown, "utf8");
+      delete rec.error;
       pass1Docs.push({ podId: pod.podId, sessionId: rec.sessionId, focus: pod.focus, markdown });
-      persist({ pass1Sessions: [...pass1ByPodId.values()] });
+      persist({ pass1Sessions: serializePass1(pass1ByPodId) });
     }
 
     let finalDoc = pass1Docs[0]?.markdown || "";
@@ -457,41 +625,129 @@ export async function runPodTournament(
       const effectiveMaxBytes = Math.max(4096, Math.min(SEED_CONTEXT_MAX_BYTES, Math.trunc(Number(maxSeedBytes) || DEFAULT_SEED_TARGET_BYTES)) - guidanceBytes);
       const compacted = compactPass1Outputs(pass1Docs, { goal: plan.goal, maxBytes: effectiveMaxBytes });
       const seedMarkdown = apexGuidanceBlock ? `${apexGuidanceBlock}\n\n${compacted.markdown}` : compacted.markdown;
-      const seedDir = path.resolve(store.dataDir, "tournaments");
+      const { seedDir, seedPath } = resolveContainedSeedPath(store.dataDir, id);
       mkdirSync(seedDir, { recursive: true });
-      const seedPath = path.resolve(seedDir, `${id}-pass2-seed.md`);
       writeFileSync(seedPath, seedMarkdown, "utf8");
       const seedBytes = Buffer.byteLength(seedMarkdown, "utf8");
 
-      let pass2SessionId = state.pass2SessionId;
-      if (!pass2SessionId) {
-        pass2SessionId = await startAdhdSession(
+      const divergencePayload = {
+        ...compacted.divergenceSummary,
+        seedBytes,
+        compacted: compacted.compacted,
+      };
+      const pass2Meta = {
+        attempt: Math.max(0, Math.trunc(Number(state.pass2Meta?.attempt) || (state.pass2SessionId ? 1 : 0))),
+        status: state.pass2Meta?.status || (state.pass2SessionId ? "running" : "pending"),
+        requestId: state.pass2Meta?.requestId || (state.pass2SessionId ? buildPhaseRequestId(id, "apex", 1) : null),
+        failedSessionIds: Array.isArray(state.pass2Meta?.failedSessionIds) ? [...state.pass2Meta.failedSessionIds] : [],
+      };
+
+      const launchPass2 = async (startAttempt) => {
+        pass2Meta.attempt = startAttempt;
+        pass2Meta.requestId = buildPhaseRequestId(id, "apex", startAttempt);
+        pass2Meta.status = "launching";
+        delete pass2Meta.error;
+        persist({
+          status: "running_pass2",
+          pass2SessionId: null,
+          pass2Meta: { ...pass2Meta },
+          mergedSeedPath: seedPath,
+          divergenceSummary: divergencePayload,
+        });
+
+        const started = await startAdhdSessionWithRetry(
           originUrl,
           {
-            requestId: `${id}:apex`,
+            tournamentId: id,
+            phaseKey: "apex",
+            startAttempt,
             goal: plan.pass2Apex.goal || `${plan.goal} [Pass 2 Apex Synthesis]`,
             contextFile: seedPath,
             configuration: plan.pass2Apex.configuration,
+            onAttempt: ({ attempt, requestId }) => {
+              pass2Meta.attempt = attempt;
+              pass2Meta.requestId = requestId;
+              pass2Meta.status = "launching";
+              persist({
+                status: "running_pass2",
+                pass2SessionId: null,
+                pass2Meta: { ...pass2Meta },
+                mergedSeedPath: seedPath,
+                divergenceSummary: divergencePayload,
+              });
+            },
           },
           { fetchImpl, timeoutMs: safeTimeout },
         );
-      }
-      persist({
-        status: "running_pass2",
-        pass2SessionId,
-        mergedSeedPath: seedPath,
-        divergenceSummary: {
-          ...compacted.divergenceSummary,
-          seedBytes,
-          compacted: compacted.compacted,
-        },
-      });
 
-      await pollAdhdSessionUntilDone(originUrl, pass2SessionId, {
-        fetchImpl,
-        pollIntervalMs: safePoll,
-        timeoutMs: safeTimeout,
-      });
+        pass2Meta.attempt = started.attempt;
+        pass2Meta.requestId = started.requestId;
+        pass2Meta.status = "running";
+        persist({
+          status: "running_pass2",
+          pass2SessionId: started.sessionId,
+          pass2Meta: { ...pass2Meta },
+          mergedSeedPath: seedPath,
+          divergenceSummary: divergencePayload,
+        });
+        return started;
+      };
+
+      let pass2SessionId = state.pass2SessionId;
+      let pass2ReusedPreexisting = false;
+      if (isTerminalFailureStatus(pass2Meta.status)) {
+        pass2Meta.failedSessionIds = pushUniqueSessionId(pass2Meta.failedSessionIds, pass2SessionId);
+        const started = await launchPass2(Math.max(1, pass2Meta.attempt || 1) + 1);
+        pass2SessionId = started.sessionId;
+      } else if (!pass2SessionId || pass2Meta.status === "launching") {
+        const wasLaunching = pass2Meta.status === "launching";
+        const resumeAttempt = Math.max(1, pass2Meta.attempt || 1);
+        const started = await launchPass2(resumeAttempt);
+        pass2SessionId = started.sessionId;
+        if (wasLaunching && started.attempt === resumeAttempt) {
+          pass2ReusedPreexisting = true;
+        }
+      } else {
+        pass2ReusedPreexisting = true;
+        persist({
+          status: "running_pass2",
+          pass2SessionId,
+          pass2Meta: { ...pass2Meta },
+          mergedSeedPath: seedPath,
+          divergenceSummary: divergencePayload,
+        });
+      }
+
+      for (let recovery = 0; recovery <= 1; recovery += 1) {
+        try {
+          await pollAdhdSessionUntilDone(originUrl, pass2SessionId, {
+            fetchImpl,
+            pollIntervalMs: safePoll,
+            timeoutMs: safeTimeout,
+          });
+          break;
+        } catch (err) {
+          const isDead = Boolean(err?.adhdTerminalFailed) || (pass2ReusedPreexisting && err?.status === 404);
+          if (isDead) {
+            pass2Meta.status = err?.adhdState || "failed";
+            pass2Meta.error = String(err?.message || err);
+            pass2Meta.failedSessionIds = pushUniqueSessionId(pass2Meta.failedSessionIds, pass2SessionId);
+            persist({ pass2SessionId, pass2Meta: { ...pass2Meta } });
+            if (isResume && pass2ReusedPreexisting && recovery === 0) {
+              const started = await launchPass2(Math.max(1, pass2Meta.attempt || 1) + 1);
+              pass2SessionId = started.sessionId;
+              pass2ReusedPreexisting = false;
+              continue;
+            }
+          }
+          throw err;
+        }
+      }
+
+      pass2Meta.status = "completed";
+      delete pass2Meta.error;
+      persist({ pass2SessionId, pass2Meta: { ...pass2Meta } });
+
       finalDoc = await fetchAdhdFullDocument(originUrl, pass2SessionId, {
         fetchImpl,
         timeoutMs: safeTimeout,
@@ -500,7 +756,11 @@ export async function runPodTournament(
       finalSource = `apex:${pass2SessionId}`;
     }
 
-    const extracted = extractTopologyFromText(finalDoc, { source: finalSource });
+    const extracted = extractTopologyFromText(finalDoc, {
+      source: finalSource,
+      privateHoldoutId: `tournament-${id}`,
+      persistHoldouts: true,
+    });
     if (!extracted.ok) {
       const errMsg = extracted.errors[0] || extracted.collisions[0]?.message || "Extracted Apex topology failed validation.";
       const failedRow = persist({ status: "failed", topology: null, error: errMsg });
@@ -510,6 +770,9 @@ export async function runPodTournament(
         tournament: failedRow,
         topology: null,
         planPayload: null,
+        hasPrivateHoldouts: false,
+        privateHoldoutRef: null,
+        privateHoldoutKeys: [],
         errors: extracted.errors,
         collisions: extracted.collisions,
         missingKeys: extracted.missingKeys,
@@ -527,6 +790,9 @@ export async function runPodTournament(
       tournament: completedRow,
       topology: extracted.topology,
       planPayload: extracted.planPayload,
+      hasPrivateHoldouts: Boolean(extracted.hasPrivateHoldouts),
+      privateHoldoutRef: extracted.privateHoldoutRef || null,
+      privateHoldoutKeys: extracted.privateHoldoutKeys || [],
       errors: [],
       collisions: [],
       missingKeys: [],

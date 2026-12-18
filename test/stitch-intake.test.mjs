@@ -1,0 +1,588 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createToolHandler, TOOLS } from "../src/mcp.mjs";
+import { validateTopology } from "../src/partition.mjs";
+import { defaultTestScratchBase } from "../src/paths.mjs";
+import {
+  probeStitchFleetReadiness,
+  rankStitchCandidates,
+  runStitchIntake,
+  scanStitchBanlist,
+} from "../src/stitch-intake.mjs";
+import { OverdriveStore } from "../src/store.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TEST_SCRATCH_BASE = defaultTestScratchBase();
+mkdirSync(TEST_SCRATCH_BASE, { recursive: true });
+
+const cleanupFns = [];
+afterEach(async () => {
+  while (cleanupFns.length) {
+    const fn = cleanupFns.pop();
+    try {
+      await fn();
+    } catch {}
+  }
+});
+
+function makeTempDir(prefix) {
+  const dir = mkdtempSync(path.join(TEST_SCRATCH_BASE, `${prefix}-`));
+  cleanupFns.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const SAMPLE_MANIFEST = {
+  schema_version: 2,
+  workspaces: [
+    {
+      slug: "adhd-overdrive",
+      id: "834f4b60-8b11-474c-850c-88edade93b47",
+      displayName: "adhd-overdrive",
+      repos: ["OnlyTerp/overdrive", "OnlyTerp/adhd"],
+      autonomyLevel: "CREATE_ASSETS",
+      customSkillId: "adhd-overdrive-rsi-northstar",
+    },
+    {
+      slug: "shardmap",
+      id: "9a4468a7-d724-4ec1-bb30-17d0ff35293c",
+      displayName: "shardmap",
+      repos: ["OnlyTerp/shardmap"],
+      autonomyLevel: "CREATE_ASSETS",
+      customSkillId: "shardmap-rsi-northstar",
+    },
+    {
+      slug: "fast-re",
+      id: "d2fd8c1e-3aa7-4ce2-b68b-0f4a27233692",
+      displayName: "fast-re",
+      repos: ["OnlyTerp/fast-re"],
+      autonomyLevel: "CREATE_SUGGESTIONS",
+      customSkillId: "fastre-rsi-northstar",
+    },
+    {
+      slug: "terp-code",
+      id: "48bb16f7-9ffd-4606-b09c-139b8ac2bea4",
+      displayName: "terp-code",
+      repos: ["OnlyTerp/terp-code"],
+      autonomyLevel: "CREATE_SUGGESTIONS",
+      customSkillId: "terpcode-rsi-northstar",
+    },
+  ],
+};
+
+const SAMPLE_PULSE = {
+  schema_version: 2,
+  cycle: 6,
+  timestamp: "2026-12-18T05:55:11.959Z",
+  entry_hash: "3cec44d4322c12ed730f019944c93ea9200f4a7ebd8ff20be6da80a093849143",
+  totals: { weighted_snr_pct: 80 },
+  workspaces: [
+    {
+      slug: "adhd-overdrive",
+      workspace_id: "834f4b60-8b11-474c-850c-88edade93b47",
+      display_name: "adhd-overdrive",
+      repos: ["OnlyTerp/overdrive", "OnlyTerp/adhd"],
+      autonomy: "CREATE_ASSETS",
+      priority_dist: { P0: 1, P1: 2, P2: 3, P3: 0, UNKNOWN: 0 },
+      altitude_dist: { HIGH: 3, MEDIUM: 3, LOW: 0, UNKNOWN: 0 },
+      signal_to_noise_ratio: 50,
+      recommended_actions: {
+        auto_dismiss: [],
+        promote_to_solution: [],
+        trigger_insight_wave: [],
+        meta_rsi_skill_tighten: {
+          needed: true,
+          target_custom_skill: "adhd-overdrive-rsi-northstar",
+          reasons: ["SNR 50% < 75% threshold"],
+          action: "Patch custom skill only",
+        },
+        verify_open_prs: [],
+      },
+    },
+    {
+      slug: "shardmap",
+      workspace_id: "9a4468a7-d724-4ec1-bb30-17d0ff35293c",
+      display_name: "shardmap",
+      repos: ["OnlyTerp/shardmap"],
+      autonomy: "CREATE_ASSETS",
+      priority_dist: { P0: 1, P1: 1, P2: 0, P3: 0, UNKNOWN: 0 },
+      altitude_dist: { HIGH: 2, MEDIUM: 0, LOW: 0, UNKNOWN: 0 },
+      signal_to_noise_ratio: 100,
+      recommended_actions: {
+        auto_dismiss: [],
+        promote_to_solution: [],
+        trigger_insight_wave: [
+          { loop_id: "PDsadAbGnVE", title: "Zero-Grad", reason: "0 active insights", command: "stitch generate insights -w 9a44 --loop=PDsadAbGnVE" },
+        ],
+        meta_rsi_skill_tighten: { needed: false },
+        verify_open_prs: [],
+      },
+    },
+    {
+      slug: "fast-re",
+      workspace_id: "d2fd8c1e-3aa7-4ce2-b68b-0f4a27233692",
+      display_name: "fast-re",
+      repos: ["OnlyTerp/fast-re"],
+      autonomy: "CREATE_SUGGESTIONS",
+      priority_dist: { P0: 1, P1: 0, P2: 0, P3: 0, UNKNOWN: 0 },
+      altitude_dist: { HIGH: 1, MEDIUM: 0, LOW: 0, UNKNOWN: 0 },
+      signal_to_noise_ratio: 87,
+      recommended_actions: {
+        auto_dismiss: [],
+        promote_to_solution: [],
+        trigger_insight_wave: [],
+        meta_rsi_skill_tighten: { needed: false },
+        verify_open_prs: [],
+      },
+    },
+    {
+      slug: "terp-code",
+      workspace_id: "48bb16f7-9ffd-4606-b09c-139b8ac2bea4",
+      display_name: "terp-code",
+      repos: ["OnlyTerp/terp-code"],
+      autonomy: "CREATE_SUGGESTIONS",
+      priority_dist: { P0: 0, P1: 1, P2: 0, P3: 0, UNKNOWN: 0 },
+      altitude_dist: { HIGH: 1, MEDIUM: 0, LOW: 0, UNKNOWN: 0 },
+      signal_to_noise_ratio: 72.7,
+      recommended_actions: {
+        auto_dismiss: [],
+        promote_to_solution: [],
+        trigger_insight_wave: [],
+        meta_rsi_skill_tighten: { needed: false },
+        verify_open_prs: [],
+      },
+    },
+  ],
+};
+
+const MOCK_FLEET = {
+  harnesses: {
+    antigravity: { id: "antigravity", installed: true, family: "google", costTier: "included" },
+    codex: { id: "codex", installed: true, family: "openai", costTier: "included" },
+    claude: { id: "claude", installed: true, family: "anthropic", costTier: "included" },
+    devin: { id: "devin", installed: true, family: "devin", costTier: "free" },
+  },
+  routingWarnings: [],
+  degradedAccounts: [],
+  infra: {
+    aipc: { ready: true, path: "/mock/aipc.py" },
+  },
+};
+
+describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
+  it("deterministically ranks P0/P1/HIGH Boss-Fight candidates, enforces banlist filters, and separates CREATE_ASSETS vs CREATE_SUGGESTIONS autonomy", async () => {
+    // Direct banlist scanner checks
+    assert.ok(scanStitchBanlist("Run WCAG 2.1 a11y audit at 320px", "adhd-overdrive").some((h) => h.ruleId === "wcag_a11y_noise"));
+    assert.ok(scanStitchBanlist("Train a LoRA adapter with SGD fine-tuning", "shardmap").some((h) => h.ruleId === "shardmap_gradient_training"));
+    assert.ok(scanStitchBanlist("Re-enable wgpu renderer", "terp-code").some((h) => h.ruleId === "terpcode_deleted_wgpu"));
+    assert.ok(scanStitchBanlist("npm install express for studio", "adhd-overdrive").some((h) => h.ruleId === "overdrive_npm_dep"));
+    assert.equal(scanStitchBanlist("Fix pod-tournament path traversal and resume deadlocks", "adhd-overdrive").length, 0);
+
+    const bossFights = [
+      // P2/MEDIUM -> filtered out as low priority
+      {
+        id: "low-1",
+        workspace: "adhd-overdrive",
+        title: "Minor docs typo",
+        priority: "P2",
+        altitude: "MEDIUM",
+        ownedGlobs: ["docs/**"],
+      },
+      // Banlist leak on shardmap (LoRA/SGD) -> rejected!
+      {
+        id: "ban-lora",
+        workspace: "shardmap",
+        title: "Use LoRA fine-tuning fallback",
+        description: "Run gradient-descent backprop instead of zero-grad",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["shardmap/train.py"],
+      },
+      // Banlist leak on adhd-overdrive (external npm dep) -> rejected!
+      {
+        id: "ban-npm",
+        workspace: "adhd-overdrive",
+        title: "Add npm dependency express for HTTP routing",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/server.mjs"],
+      },
+      // Resolved insight -> filtered into alreadyResolved
+      {
+        id: "done-1",
+        workspace: "adhd-overdrive",
+        title: "Already closed bug",
+        state: "RESOLVED",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/done.mjs"],
+      },
+      // Valid P1/HIGH in CREATE_ASSETS (safe auto-executable)
+      {
+        id: "od-p1-routing",
+        workspace: "adhd-overdrive",
+        title: "Fix routing quota cap bypass",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["src/routing.mjs", "src/assistants.mjs"],
+      },
+      // Valid P0/HIGH in CREATE_SUGGESTIONS (fast-re -> MUST be approval-gated!)
+      {
+        id: "fr-p0-pe64",
+        workspace: "fast-re",
+        title: "Harden hostile PE64 section bounds",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["evals/pe64_bounds.mjs"],
+      },
+      // Valid P0/HIGH in CREATE_ASSETS (adhd-overdrive -> #1 rank, auto-executable!)
+      {
+        id: "od-p0-pod",
+        workspace: "adhd-overdrive",
+        title: "Fix pod-tournament path traversal",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/pod-tournament.mjs"],
+      },
+      // Valid P1/HIGH in CREATE_ASSETS touching protected checks/rsi-benchmark.mjs -> MUST be approval-gated!
+      {
+        id: "od-p1-protected",
+        workspace: "adhd-overdrive",
+        title: "Adjust benchmark harness",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["checks/rsi-benchmark.mjs"],
+      },
+    ];
+
+    const runA = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      bossFights,
+      fleet: MOCK_FLEET,
+      aipcProbe: async () => ({ reachable: true, status: "online", summary: "ok" }),
+      now: "2026-12-18T08:00:00.000Z",
+    });
+    // Reversed input order MUST produce identical deterministic ranking & intakeId!
+    const runB = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      bossFights: [...bossFights].reverse(),
+      fleet: MOCK_FLEET,
+      aipcProbe: async () => ({ reachable: true, status: "online", summary: "ok" }),
+      now: "2026-12-18T08:00:00.000Z",
+    });
+
+    assert.equal(runA.ok, true);
+    assert.equal(runA.intakeId, runB.intakeId);
+    assert.deepEqual(
+      runA.rankedCandidates.map((c) => c.candidateId),
+      runB.rankedCandidates.map((c) => c.candidateId),
+    );
+
+    // P0/HIGH CREATE_ASSETS ranks #1 ahead of P0/HIGH CREATE_SUGGESTIONS, ahead of P1/HIGH
+    assert.equal(runA.rankedCandidates[0].candidateId, "od-p0-pod");
+    assert.equal(runA.rankedCandidates[1].candidateId, "fr-p0-pe64");
+
+    // Banlist, low-priority, and resolved filters worked
+    assert.equal(runA.filteredOut.banlist.length, 2);
+    assert.equal(runA.filteredOut.lowPriority.length, 1);
+    assert.equal(runA.filteredOut.alreadyResolved.length, 1);
+    assert.equal(runA.approvalManifest.blockedByBanlist.length, 2);
+
+    // Autonomy & protected-file enforcement in 1-click approval manifest
+    const autoIds = new Set(runA.approvalManifest.autoExecutableLanes.map((l) => l.candidateId));
+    assert.equal(autoIds.has("od-p0-pod"), true, "CREATE_ASSETS safe lane must be auto-executable");
+    assert.equal(autoIds.has("od-p1-routing"), true);
+    assert.equal(autoIds.has("fr-p0-pe64"), false, "CREATE_SUGGESTIONS lane must NEVER be auto-executable");
+    assert.equal(autoIds.has("od-p1-protected"), false, "Lane touching protected benchmark file must NEVER be auto-executable");
+    assert.equal(autoIds.has("ban-lora"), false);
+    assert.equal(autoIds.has("ban-npm"), false);
+
+    const gatedByCand = new Map(
+      runA.approvalManifest.approvalGatedActions
+        .filter((a) => a.candidateId)
+        .map((a) => [a.candidateId, a]),
+    );
+    assert.ok(gatedByCand.get("fr-p0-pe64")?.reasons.includes("workspace_autonomy_create_suggestions"));
+    assert.ok(gatedByCand.get("od-p1-protected")?.reasons.includes("touches_protected_files"));
+
+    // Emitted missionTopology passes Overdrive's own validateTopology fail-closed
+    assert.equal(validateTopology(runA.missionTopology).ok, true);
+
+    // Direct determinism check on rankStitchCandidates
+    const ranked = rankStitchCandidates([
+      { priority: "P1", altitude: "HIGH", sourceKind: "stitch_insight", autonomy: "CREATE_ASSETS", workspaceSlug: "b", candidateId: "2", title: "B" },
+      { priority: "P0", altitude: "MEDIUM", sourceKind: "stitch_insight", autonomy: "CREATE_SUGGESTIONS", workspaceSlug: "a", candidateId: "1", title: "A" },
+    ]);
+    assert.equal(ranked[0].priority, "P0");
+  });
+
+  it("negative control: flags and serializes overlapping lane globs & frozen contract overlaps via partition.mjs (NEVER emits colliding parallel lanes)", async () => {
+    const overlappingBossFights = [
+      {
+        id: "lane-p0-root",
+        workspace: "adhd-overdrive",
+        title: "P0 harden routing module",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/routing.mjs"],
+      },
+      {
+        id: "lane-p1-broad-overlap",
+        workspace: "adhd-overdrive",
+        title: "P1 refactor all src files",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["src/*.mjs"], // Overlaps src/routing.mjs!
+      },
+      {
+        id: "lane-p1-same-file",
+        workspace: "adhd-overdrive",
+        title: "P1 second edit to routing",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["src/routing.mjs"], // Overlaps BOTH wave 0 and wave 1!
+      },
+      {
+        id: "lane-p1-disjoint-ui",
+        workspace: "adhd-overdrive",
+        title: "P1 disjoint UI polish",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["ui/timeline.js"], // Disjoint -> CAN run in parallel in Wave 0!
+      },
+      {
+        id: "lane-p0-contract-hit",
+        workspace: "adhd-overdrive",
+        title: "P0 tries to touch frozen contract",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["ui/contracts.js"], // Overlaps frozen sharedContracts!
+      },
+    ];
+
+    const out = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      bossFights: overlappingBossFights,
+      workspaceFilter: "adhd-overdrive",
+      sharedContracts: [{ path: "ui/contracts.js", description: "Frozen UI contracts" }],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+    });
+
+    assert.equal(out.ok, true);
+    // Contract-overlapping lane is blocked completely from all waves
+    assert.equal(out.summary.contractConflictsBlocked, 1);
+    assert.ok(out.serializedConflicts.some((c) => c.kind === "contract_lane_overlap" && c.contract === "ui/contracts.js"));
+
+    // Wave 0 has ONLY the disjoint pair: lane-p0-root + lane-p1-disjoint-ui
+    const wave0Candidates = out.waves[0].lanes.map((l) => l.candidateId);
+    assert.deepEqual(wave0Candidates, ["lane-p0-root", "lane-p1-disjoint-ui"]);
+
+    // Overlapping lanes are serialized into Waves 1 and 2 with explicit dependsOn & serializedConflicts
+    assert.equal(out.waves.length, 3);
+    assert.deepEqual(out.waves[1].lanes.map((l) => l.candidateId), ["lane-p1-broad-overlap"]);
+    assert.deepEqual(out.waves[2].lanes.map((l) => l.candidateId), ["lane-p1-same-file"]);
+    assert.ok(out.waves[1].lanes[0].dependsOn.length >= 1);
+    assert.ok(out.waves[2].lanes[0].dependsOn.length >= 1);
+    assert.ok(out.summary.overlapConflictsSerialized >= 2);
+
+    // Every emitted wave AND missionTopology MUST pass validateTopology with 0 collisions!
+    const topCheck = validateTopology(out.missionTopology);
+    assert.equal(topCheck.ok, true, topCheck.errors.concat(topCheck.collisions.map((c) => c.message)).join("; "));
+    assert.equal(topCheck.collisions.length, 0);
+    for (const w of out.waves) {
+      assert.equal(w.validation.ok, true);
+      assert.equal(w.validation.collisions.length, 0);
+      assert.equal(validateTopology({ sharedContracts: out.missionTopology.sharedContracts, lanes: w.lanes, gates: out.missionTopology.gates }).ok, true);
+    }
+
+    // Serialized waves MUST be approval-gated, NEVER auto-executable in Wave 0!
+    const autoIds = new Set(out.approvalManifest.autoExecutableLanes.map((l) => l.candidateId));
+    assert.equal(autoIds.has("lane-p1-broad-overlap"), false);
+    assert.equal(autoIds.has("lane-p1-same-file"), false);
+    assert.equal(autoIds.has("lane-p0-contract-hit"), false);
+  });
+
+  it("handles aipc online, offline/unreachable, disabled, and unmeasured fleet readiness gracefully without throwing", async () => {
+    const prevDisable = process.env.OVERDRIVE_DISABLE_AIPC;
+    delete process.env.OVERDRIVE_DISABLE_AIPC;
+    cleanupFns.push(() => {
+      if (prevDisable === undefined) delete process.env.OVERDRIVE_DISABLE_AIPC;
+      else process.env.OVERDRIVE_DISABLE_AIPC = prevDisable;
+    });
+
+    // 1. Online via injectable probe
+    const online = await probeStitchFleetReadiness({
+      fleet: MOCK_FLEET,
+      aipcProbe: async () => ({ reachable: true, status: "online", summary: "32 threads free" }),
+    });
+    assert.equal(online.readiness.aipc.status, "online");
+    assert.equal(online.readiness.aipc.ready, true);
+    assert.equal(online.fleet.infra.aipc.ready, true);
+
+    // 2. Unreachable / throwing probe -> graceful offline fallback
+    const offline = await probeStitchFleetReadiness({
+      fleet: MOCK_FLEET,
+      aipcProbe: async () => {
+        throw new Error("ssh: connect to host aipc timed out");
+      },
+    });
+    assert.equal(offline.readiness.aipc.status, "offline");
+    assert.equal(offline.readiness.aipc.ready, false);
+    assert.equal(offline.readiness.aipc.reachable, false);
+    assert.match(offline.readiness.aipc.reason, /timed out/i);
+    assert.equal(offline.fleet.infra.aipc.ready, false);
+
+    // 3. Unconfigured / skipped -> unmeasured
+    const unmeasured = await probeStitchFleetReadiness({
+      fleet: { ...MOCK_FLEET, infra: { aipc: { ready: false, path: null } } },
+    });
+    assert.equal(unmeasured.readiness.aipc.status, "unmeasured");
+    assert.equal(unmeasured.readiness.aipc.ready, false);
+
+    // 4. OVERDRIVE_DISABLE_AIPC=1 -> disabled
+    process.env.OVERDRIVE_DISABLE_AIPC = "1";
+    const disabled = await probeStitchFleetReadiness({ fleet: MOCK_FLEET });
+    assert.equal(disabled.readiness.aipc.status, "disabled");
+    assert.equal(disabled.readiness.aipc.ready, false);
+  });
+
+  it("supports UTF-16LE/UTF-8 BOM Boss-Fight files, atomic crash-resumable --out checkpoints, MCP overdrive_stitch_intake, and CLI stitch-intake + validate", async () => {
+    const dir = makeTempDir("stitch-intake-e2e");
+    const pulseFile = path.join(dir, "pulse.json");
+    const manifestFile = path.join(dir, "workspaces.json");
+    const bfDir = path.join(dir, "boss-fights");
+    const outFile = path.join(dir, "intake-topology.json");
+    mkdirSync(bfDir, { recursive: true });
+
+    writeFileSync(pulseFile, JSON.stringify(SAMPLE_PULSE, null, 2), "utf8");
+    writeFileSync(manifestFile, JSON.stringify(SAMPLE_MANIFEST, null, 2), "utf8");
+
+    // Write one insight in UTF-16LE with BOM (PowerShell 5.1 default) and one in UTF-8 with BOM!
+    const insightUtf16 = JSON.stringify({
+      success: true,
+      data: {
+        id: "43db6ac1-529d-4a87-8d0c-8e1c3e505adc",
+        title: "Pod-tournament runner allows path traversal",
+        description: "Fix src/pod-tournament.mjs validation and resume deadlocks.",
+        state: "ACTIVE",
+        priority: "P0",
+        altitude: "HIGH",
+        name: "workspaces/834f4b60-8b11-474c-850c-88edade93b47/insights/43db6ac1-529d-4a87-8d0c-8e1c3e505adc",
+      },
+    });
+    writeFileSync(
+      path.join(bfDir, "43db6ac1.json"),
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(insightUtf16, "utf16le")]),
+    );
+
+    const receiptUtf8Bom = JSON.stringify({
+      receiptId: "bf-routing-1",
+      workspace: "adhd-overdrive",
+      title: "Fix routing quota cap bypass",
+      description: "Fix src/assistants.mjs per-account quota tracking.",
+      priority: "P1",
+      altitude: "HIGH",
+      ownedGlobs: ["src/assistants.mjs"],
+    });
+    writeFileSync(
+      path.join(bfDir, "bf-routing.json"),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(receiptUtf8Bom, "utf8")]),
+    );
+
+    // 1. CLI execution with --pulse --manifest --boss-fights-dir --out --json
+    const cli = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "bin", "overdrive.mjs"),
+        "stitch-intake",
+        "--pulse",
+        pulseFile,
+        "--manifest",
+        manifestFile,
+        "--boss-fights-dir",
+        bfDir,
+        "--workspace",
+        "adhd-overdrive",
+        "--no-aipc-probe",
+        "--out",
+        outFile,
+        "--json",
+      ],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, OVERDRIVE_IGNORE_USER_CONFIG: "1", OVERDRIVE_DISABLE_AIPC: "1" },
+        shell: false,
+        windowsHide: true,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(cli.status, 0, cli.stderr || cli.stdout);
+    const parsedCli = JSON.parse(cli.stdout);
+    assert.equal(parsedCli.ok, true);
+    assert.equal(existsSync(outFile), true);
+    assert.equal(parsedCli.rankedCandidates[0].candidateId, "43db6ac1-529d-4a87-8d0c-8e1c3e505adc");
+    assert.deepEqual(parsedCli.rankedCandidates[0].ownedGlobs, ["src/pod-tournament.mjs"]);
+    assert.equal(parsedCli.rankedCandidates[1].candidateId, "bf-routing-1");
+    assert.equal(parsedCli.resumeState.resumable, true);
+    assert.equal(parsedCli.resumeState.pendingWave, 0);
+
+    // 2. Crash-resume preservation: mark Wave 0 lane completed in checkpoint and re-run intake
+    const saved = JSON.parse(readFileSync(outFile, "utf8"));
+    const firstLaneId = saved.waves[0].lanes[0].id;
+    const allWave0LaneIds = saved.waves[0].lanes.map((l) => l.id);
+    saved.resumeState.completedLaneIds = allWave0LaneIds;
+    writeFileSync(outFile, JSON.stringify(saved, null, 2), "utf8");
+
+    const resumed = await runStitchIntake({
+      pulsePath: pulseFile,
+      manifestPath: manifestFile,
+      bossFightsDir: bfDir,
+      workspaceFilter: "adhd-overdrive",
+      skipAipcProbe: true,
+      outPath: outFile,
+      fleet: MOCK_FLEET,
+    });
+    assert.equal(resumed.intakeId, parsedCli.intakeId);
+    assert.equal(resumed.resumeState.restoredFromCheckpoint, true);
+    assert.ok(resumed.resumeState.completedLaneIds.includes(firstLaneId));
+    assert.equal(resumed.resumeState.pendingWave, resumed.waves.length);
+
+    // 3. `overdrive validate <outFile>` validates the emitted intake JSON directly
+    const valCli = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "bin", "overdrive.mjs"), "validate", outFile],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, OVERDRIVE_IGNORE_USER_CONFIG: "1", OVERDRIVE_DISABLE_AIPC: "1" },
+        shell: false,
+        windowsHide: true,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(valCli.status, 0, valCli.stderr || valCli.stdout);
+    assert.equal(JSON.parse(valCli.stdout).ok, true);
+
+    // 4. MCP tool `overdrive_stitch_intake` is registered in TOOLS and works end-to-end
+    assert.ok(TOOLS.some((t) => t.name === "overdrive_stitch_intake"));
+    const store = new OverdriveStore(makeTempDir("stitch-mcp-store"));
+    cleanupFns.push(() => store.close());
+    const handler = createToolHandler(store, { fleetOverride: MOCK_FLEET });
+    const mcpOut = await handler("overdrive_stitch_intake", {
+      pulsePath: pulseFile,
+      manifestPath: manifestFile,
+      bossFightsDir: bfDir,
+      workspace: "adhd-overdrive",
+      skipAipcProbe: true,
+    });
+    assert.equal(mcpOut.ok, true);
+    assert.equal(mcpOut.intakeId, parsedCli.intakeId);
+    assert.equal(mcpOut.missionTopology.validation.ok, true);
+  });
+});

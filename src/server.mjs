@@ -254,13 +254,16 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         const sinceParam = url.searchParams.get("since");
         const maxAgeParam = url.searchParams.get("maxAgeSeconds");
         const maxUsageParam = url.searchParams.get("maxUsagePct");
+        const parsedMaxAge = maxAgeParam !== null && maxAgeParam.trim() !== "" ? Number(maxAgeParam) : NaN;
+        const parsedMaxUsage = maxUsageParam !== null && maxUsageParam.trim() !== "" ? Number(maxUsageParam) : NaN;
+        const parsedSince = sinceParam !== null && sinceParam.trim() !== "" ? Number(sinceParam) : NaN;
         const poolOpts = {
-          ...(maxAgeParam !== null && Number.isFinite(Number(maxAgeParam)) ? { maxAgeSeconds: Number(maxAgeParam) } : {}),
-          ...(maxUsageParam !== null && Number.isFinite(Number(maxUsageParam)) ? { maxUsagePct: Number(maxUsageParam) } : {}),
+          ...(Number.isFinite(parsedMaxAge) && parsedMaxAge > 0 ? { maxAgeSeconds: parsedMaxAge } : {}),
+          ...(Number.isFinite(parsedMaxUsage) && parsedMaxUsage > 0 && parsedMaxUsage <= 100 ? { maxUsagePct: parsedMaxUsage } : {}),
         };
         const rawPool = readAccountPool(poolOpts);
         const brief = readTeamBrief({
-          ...(sinceParam !== null && Number.isFinite(Number(sinceParam)) ? { since: Number(sinceParam) } : {}),
+          ...(Number.isFinite(parsedSince) ? { since: parsedSince } : {}),
         });
         const pool = mergeTeamBriefIntoPool(rawPool, brief, poolOpts);
         const role = url.searchParams.get("role") || "research";
@@ -359,6 +362,9 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         if (hasTopology) {
           const planned = store.planMission(mission.id, {
             ...topology,
+            ...(body.privateHoldoutRef || body.topology?.privateHoldoutRef
+              ? { privateHoldoutRef: body.privateHoldoutRef || body.topology?.privateHoldoutRef }
+              : {}),
             routingMode,
             activeHarness,
             fleet: fleetOverride,

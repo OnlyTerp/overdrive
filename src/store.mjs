@@ -7,7 +7,12 @@ import { EventEmitter } from "node:events";
 import { buildShowcaseSpec } from "./demo.mjs";
 import { validateTopology, normalizeRelPattern } from "./partition.mjs";
 import { defaultDataDir } from "./paths.mjs";
-import { extractPrivateHoldoutFields, savePrivateHoldout, stripPrivateRatchetFields } from "./ratchet.mjs";
+import {
+  extractPrivateHoldoutFields,
+  loadPrivateHoldout,
+  savePrivateHoldout,
+  stripPrivateRatchetFields,
+} from "./ratchet.mjs";
 import { detectFleet, resolveMissionRouting, ROUTING_MODES } from "./routing.mjs";
 import { POD_TOURNAMENT_DDL } from "./pod-tournament.mjs";
 import { RSI_TABLE_DDL } from "./rsi.mjs";
@@ -381,6 +386,7 @@ export class OverdriveStore extends EventEmitter {
         }
       }
     };
+    ensureColumns("pod_tournaments", [["pass2_meta_json", "TEXT"]]);
     ensureColumns("missions", [["fixture_version", "TEXT"]]);
     ensureColumns("lanes", [
       ["head_sha", "TEXT"],
@@ -627,7 +633,10 @@ export class OverdriveStore extends EventEmitter {
   }
 
   /** Validate topology & routing mechanically and save contracts + lanes + gates. */
-  planMission(missionId, { sharedContracts = [], lanes = [], gates = [], routingMode, activeHarness, fleet } = {}) {
+  planMission(
+    missionId,
+    { sharedContracts = [], lanes = [], gates = [], routingMode, activeHarness, fleet, privateHoldoutRef = null, privateDir = null } = {},
+  ) {
     const m = this.requireMission(missionId);
     if (["swarming", "verifying", "completed"].includes(m.state)) {
       throw new Error(`Cannot re-plan mission while in state "${m.state}". Escalate or reset first.`);
@@ -661,10 +670,24 @@ export class OverdriveStore extends EventEmitter {
     const rawById = new Map(lanes.map((l) => [String(l?.id || "").trim(), l]));
     const now = iso();
 
+    // Import any pre-extracted coordinator-private holdouts referenced by privateHoldoutRef BEFORE inline overrides.
+    const importedHoldouts =
+      typeof privateHoldoutRef === "string" && privateHoldoutRef.trim()
+        ? loadPrivateHoldout(privateHoldoutRef.trim(), null, privateDir)
+        : null;
+
     this.tx(() => {
       this.db.prepare("DELETE FROM contracts WHERE mission_id=?").run(m.id);
       this.db.prepare("DELETE FROM lanes WHERE mission_id=?").run(m.id);
       this.db.prepare("DELETE FROM gates WHERE mission_id=?").run(m.id);
+
+      if (importedHoldouts && typeof importedHoldouts === "object" && !Array.isArray(importedHoldouts)) {
+        for (const [hKey, hSpec] of Object.entries(importedHoldouts)) {
+          if (hKey && hSpec && typeof hSpec === "object" && !Array.isArray(hSpec)) {
+            savePrivateHoldout(m.id, hKey, hSpec, privateDir);
+          }
+        }
+      }
 
       const cStmt = this.db.prepare("INSERT INTO contracts(mission_id, path, description, sha256, frozen_at) VALUES(?,?,?,NULL,NULL)");
       for (const c of check.normalized.sharedContracts) {
@@ -680,7 +703,7 @@ export class OverdriveStore extends EventEmitter {
         const initialTel = normalizeLaneTelemetry(raw.telemetry || raw, l.worker, null, {});
         const laneCfg = extractPublicLaneConfig(l);
         const privLane = extractPrivateHoldoutFields(raw.ratchet || l.ratchet);
-        if (privLane) savePrivateHoldout(m.id, `lane:${l.id}`, privLane);
+        if (privLane) savePrivateHoldout(m.id, `lane:${l.id}`, privLane, privateDir);
         lStmt.run(
           m.id,
           l.id,
@@ -705,7 +728,7 @@ export class OverdriveStore extends EventEmitter {
         const rawGate = rawGateById.get(g.id) || {};
         const gateCfg = extractPublicGateConfig(g);
         const privGate = extractPrivateHoldoutFields(rawGate.ratchet || g.ratchet);
-        if (privGate) savePrivateHoldout(m.id, `gate:${g.id}`, privGate);
+        if (privGate) savePrivateHoldout(m.id, `gate:${g.id}`, privGate, privateDir);
         gStmt.run(m.id, g.id, g.title, g.cmd, g.offload, g.required ? 1 : 0, gateCfg ? JSON.stringify(gateCfg) : null, now);
       }
 
@@ -1555,6 +1578,7 @@ export class OverdriveStore extends EventEmitter {
       plan: safeJsonParse(row.plan_json, null),
       pass1Sessions: safeJsonParse(row.pass1_sessions_json, []),
       pass2SessionId: row.pass2_session_id || null,
+      pass2Meta: safeJsonParse(row.pass2_meta_json, null),
       mergedSeedPath: row.merged_seed_path || null,
       divergenceSummary: safeJsonParse(row.divergence_summary_json, null),
       topology: safeJsonParse(row.topology_json, null),
@@ -1570,9 +1594,9 @@ export class OverdriveStore extends EventEmitter {
       .prepare(
         `INSERT INTO pod_tournaments(
           id, goal, mode, status, adhd_origin, plan_json, pass1_sessions_json,
-          pass2_session_id, merged_seed_path, divergence_summary_json, topology_json, error,
+          pass2_session_id, pass2_meta_json, merged_seed_path, divergence_summary_json, topology_json, error,
           created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
           goal=excluded.goal,
           mode=excluded.mode,
@@ -1581,6 +1605,7 @@ export class OverdriveStore extends EventEmitter {
           plan_json=excluded.plan_json,
           pass1_sessions_json=excluded.pass1_sessions_json,
           pass2_session_id=excluded.pass2_session_id,
+          pass2_meta_json=excluded.pass2_meta_json,
           merged_seed_path=excluded.merged_seed_path,
           divergence_summary_json=excluded.divergence_summary_json,
           topology_json=excluded.topology_json,
@@ -1596,6 +1621,7 @@ export class OverdriveStore extends EventEmitter {
         JSON.stringify(t.plan || {}),
         JSON.stringify(t.pass1Sessions || []),
         t.pass2SessionId || null,
+        t.pass2Meta ? JSON.stringify(t.pass2Meta) : null,
         t.mergedSeedPath || null,
         t.divergenceSummary ? JSON.stringify(t.divergenceSummary) : null,
         t.topology ? JSON.stringify(t.topology) : null,

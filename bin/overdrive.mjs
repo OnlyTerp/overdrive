@@ -11,6 +11,7 @@ import { validateTopology } from "../src/partition.mjs";
 import { detectFleet, resolveMissionRouting } from "../src/routing.mjs";
 import { getRsiOverview, scanRsiOpportunities } from "../src/rsi.mjs";
 import { startStudioServer } from "../src/server.mjs";
+import { runStitchIntake } from "../src/stitch-intake.mjs";
 import { OverdriveStore, defaultDataDir } from "../src/store.mjs";
 import { VERSION } from "../src/version.mjs";
 import { auditAndVerifyLane } from "../src/worktree.mjs";
@@ -21,6 +22,9 @@ const args = process.argv.slice(2);
 const cmd = args[0] && !args[0].startsWith("-") ? args.shift() : "help";
 
 function flag(name) {
+  const prefix = `${name}=`;
+  const eqArg = args.find((a) => a.startsWith(prefix));
+  if (eqArg !== undefined) return eqArg.slice(prefix.length);
   const i = args.indexOf(name);
   if (i === -1) return null;
   const val = args[i + 1];
@@ -47,6 +51,8 @@ Usage:
   overdrive pod-plan [--goal "..."] [--thinkers 12] [--pod-size 5] [--harness antigravity]
                                                          Plan a 1-40 thinker Pod-Tournament + 4-judge Apex topology
   overdrive assistants [--role research] [--since <ts>]  Read team_cli.py brief merged with ACCOUNT_ROUTER pool freshness
+  overdrive stitch-intake [--pulse <path>] [--manifest <path>] [--boss-fights-dir <dir>] [--workspace <slug>] [--out <path>] [--json]
+                                                         Rank Stitch Boss-Fight candidates into a disjoint topology + 1-click approval manifest
   overdrive rsi <scan|benchmark|overview> [--data <dir>] [--root <dir>]
                                                          Run strict-local RSI scan, benchmark, or overview
 `);
@@ -76,12 +82,13 @@ if (cmd === "mcp") {
     process.exit(2);
   }
   const spec = JSON.parse(readFileSync(file, "utf8"));
-  const check = validateTopology(spec);
+  const topo = spec?.missionTopology && Array.isArray(spec.missionTopology.lanes) ? spec.missionTopology : spec;
+  const check = validateTopology(topo);
   if (!check.ok) {
     console.error(JSON.stringify({ ok: false, errors: check.errors, collisions: check.collisions }, null, 2));
     process.exit(1);
   }
-  const mode = flag("--mode") || spec.routingMode || "playbook-auto";
+  const mode = flag("--mode") || topo.routingMode || "playbook-auto";
   const routed = resolveMissionRouting({ routingMode: mode, activeHarness: flag("--harness") || "antigravity" }, check.normalized.lanes);
   console.log(
     JSON.stringify(
@@ -177,6 +184,42 @@ if (cmd === "mcp") {
   const pool = mergeTeamBriefIntoPool(rawPool, brief);
   const selection = selectAssistantForRole(role, { pool, teamBrief: brief });
   console.log(JSON.stringify({ role, brief, pool, selection }, null, 2));
+} else if (cmd === "stitch-intake") {
+  const maxLanesRaw = flag("--max-lanes");
+  const aipcTimeoutRaw = flag("--aipc-timeout");
+  const out = await runStitchIntake({
+    ...(flag("--pulse") ? { pulsePath: flag("--pulse") } : {}),
+    ...(flag("--manifest") ? { manifestPath: flag("--manifest") } : {}),
+    ...(flag("--boss-fights-dir") ? { bossFightsDir: flag("--boss-fights-dir") } : {}),
+    ...(flag("--workspace") ? { workspaceFilter: flag("--workspace") } : {}),
+    ...(flag("--mode") ? { routingMode: flag("--mode") } : {}),
+    ...(flag("--harness") ? { activeHarness: flag("--harness") } : {}),
+    ...(maxLanesRaw ? { maxLanes: Number(maxLanesRaw) } : {}),
+    ...(aipcTimeoutRaw ? { aipcTimeoutMs: Number(aipcTimeoutRaw) } : {}),
+    ...(flag("--out") ? { outPath: flag("--out") } : {}),
+    ...(flag("--resume") ? { resumePath: flag("--resume") } : {}),
+    includePrHarvests: has("--include-prs"),
+    includeLowPriority: has("--include-low-priority"),
+    skipAipcProbe: has("--no-aipc-probe"),
+  });
+  if (has("--json")) {
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    const s = out.summary;
+    const aipc = out.fleetReadiness.aipc;
+    console.log(
+      [
+        `Stitch Intake ${out.intakeId} (cycle #${out.sources.pulseCycle ?? "?"}, workspaces=${s.workspacesScanned})`,
+        `Candidates: ${s.candidatesRanked} ranked (${s.banlistFiltered} banlist-blocked, ${s.lowPriorityFiltered} low-priority skipped)`,
+        `Topology: ${s.parallelWave0Lanes} parallel Wave 0 lane(s), ${s.serializedWaves} serialized wave(s), ${s.overlapConflictsSerialized} overlap(s) serialized`,
+        `Approval Manifest: ${s.autoExecutableCount} auto-executable safe lane(s), ${s.approvalGatedCount} human-approval-gated action(s)`,
+        `Fleet/aipc: aipc=${aipc.status} (ready=${aipc.ready}), harnesses=${out.fleetReadiness.harnesses.map((h) => h.id).join(",") || "none"}`,
+        out.writtenPath ? `Written: ${out.writtenPath}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
 } else if (cmd === "rsi") {
   const sub = args.find((a) => !a.startsWith("-")) || "overview";
   const rootDir = flag("--root") || REPO_ROOT;

@@ -26,7 +26,11 @@ import {
 } from "./paths.mjs";
 import { verifyLaneRegionContainment } from "./seam.mjs";
 import { CLOUD_PROVIDERS } from "./ui-contracts.mjs";
-import { unmountAllJunctions } from "./worktree.mjs";
+import {
+  classifyUntrackedPaths,
+  DEFAULT_IGNORE_UNTRACKED_GLOBS,
+  unmountAllJunctions,
+} from "./worktree.mjs";
 
 export const DEFAULT_CLAUDE_CLOUD_CAPS = Object.freeze({
   "claude-opus-5-5": 10,
@@ -1086,34 +1090,35 @@ function auditStagedIngestTree({
   exec,
 }) {
   const gitOpts = { shell: false, windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };
+  const auditBase = baseCommit || laneHead;
   const nameStatusEntries = [];
   const rawEntries = [];
 
   if (mode === "patch") {
-    const nsCached = exec("git", ["-C", stagingDir, "diff", "--cached", "--name-status", "-z", "-M", "HEAD"], gitOpts);
+    const nsCached = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--cached", "--name-status", "-z", "-M", auditBase], gitOpts);
     if ((nsCached?.status ?? 0) !== 0) {
       throw new Error(`git diff --cached --name-status failed in staging: ${nsCached?.stderr || nsCached?.stdout}`);
     }
-    const nsWork = exec("git", ["-C", stagingDir, "diff", "--name-status", "-z", "-M"], gitOpts);
+    const nsWork = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--name-status", "-z", "-M", auditBase], gitOpts);
     if ((nsWork?.status ?? 0) !== 0) {
       throw new Error(`git diff --name-status failed in staging: ${nsWork?.stderr || nsWork?.stdout}`);
     }
-    const rawCached = exec("git", ["-C", stagingDir, "diff", "--cached", "--raw", "-z", "HEAD"], gitOpts);
+    const rawCached = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--cached", "--raw", "-z", auditBase], gitOpts);
     if ((rawCached?.status ?? 0) !== 0) {
       throw new Error(`git diff --cached --raw failed in staging: ${rawCached?.stderr || rawCached?.stdout}`);
     }
-    const rawWork = exec("git", ["-C", stagingDir, "diff", "--raw", "-z"], gitOpts);
+    const rawWork = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--raw", "-z", auditBase], gitOpts);
     if ((rawWork?.status ?? 0) !== 0) {
       throw new Error(`git diff --raw failed in staging: ${rawWork?.stderr || rawWork?.stdout}`);
     }
     nameStatusEntries.push(...parseNameStatusZ(nsCached?.stdout), ...parseNameStatusZ(nsWork?.stdout));
     rawEntries.push(...parseRawDiffZ(rawCached?.stdout), ...parseRawDiffZ(rawWork?.stdout));
   } else {
-    const nsBranch = exec("git", ["-C", stagingDir, "diff", "--name-status", "-z", "-M", laneHead, "HEAD"], gitOpts);
+    const nsBranch = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--name-status", "-z", "-M", auditBase, "HEAD"], gitOpts);
     if ((nsBranch?.status ?? 0) !== 0) {
       throw new Error(`git diff --name-status failed in staging: ${nsBranch?.stderr || nsBranch?.stdout}`);
     }
-    const rawBranch = exec("git", ["-C", stagingDir, "diff", "--raw", "-z", laneHead, "HEAD"], gitOpts);
+    const rawBranch = exec("git", ["-C", stagingDir, "-c", "core.autocrlf=false", "diff", "--raw", "-z", auditBase, "HEAD"], gitOpts);
     if ((rawBranch?.status ?? 0) !== 0) {
       throw new Error(`git diff --raw failed in staging: ${rawBranch?.stderr || rawBranch?.stdout}`);
     }
@@ -1125,10 +1130,20 @@ function auditStagedIngestTree({
   if ((untrackedRes?.status ?? 0) !== 0) {
     throw new Error(`git ls-files --others failed in staging: ${untrackedRes?.stderr || untrackedRes?.stdout}`);
   }
-  const untrackedPaths = String(untrackedRes?.stdout || "")
+  const rawUntrackedPaths = String(untrackedRes?.stdout || "")
     .split("\0")
     .map((s) => normalizeRelSafe(s))
     .filter(Boolean);
+  const ignoreGlobs = [
+    ...DEFAULT_IGNORE_UNTRACKED_GLOBS,
+    ...(Array.isArray(lane?.ignoreUntrackedGlobs) ? lane.ignoreUntrackedGlobs : []),
+  ];
+  const { activeUntrackedPaths: untrackedPaths } = classifyUntrackedPaths(
+    stagingDir,
+    rawUntrackedPaths,
+    Array.isArray(lane?.readOnlyMounts) ? lane.readOnlyMounts : [],
+    ignoreGlobs,
+  );
 
   const touchedFiles = Array.from(
     new Set([...nameStatusEntries.map((e) => e.path), ...rawEntries.map((e) => e.path), ...untrackedPaths]),
@@ -1373,20 +1388,80 @@ export function ingestCloudArtifact(
 
   let stagingCreated = false;
   try {
-    const addWtRes = exec("git", ["-C", repoRoot, "worktree", "add", "--detach", stagingDir, laneHead], gitOpts);
+    const addWtRes = exec(
+      "git",
+      ["-C", repoRoot, "-c", "core.autocrlf=false", "worktree", "add", "--detach", stagingDir, laneHead],
+      gitOpts,
+    );
     if ((addWtRes?.status ?? 1) !== 0) {
       throw new Error(
         `Failed to provision staging worktree at "${stagingDir}": ${addWtRes?.stderr || addWtRes?.stdout}`,
       );
     }
     stagingCreated = true;
-    exec("git", ["-C", stagingDir, "config", "core.autocrlf", "false"], gitOpts);
 
     if (isPatchMode) {
-      const applyStageRes = exec("git", ["-C", stagingDir, "apply", "--index", "--whitespace=nowarn", "-"], {
-        ...gitOpts,
-        input: patchStr,
-      });
+      // Mirror any existing dirty tracked/untracked state from targetDir into stagingDir so
+      // cumulative multi-patch ingests are audited against the real post-ingest working tree.
+      const priorDiffRes = exec(
+        "git",
+        ["-C", targetDir, "-c", "core.autocrlf=false", "diff", "--binary", "HEAD"],
+        gitOpts,
+      );
+      if ((priorDiffRes?.status ?? 0) === 0 && String(priorDiffRes?.stdout || "").length > 0) {
+        const replayPriorRes = exec(
+          "git",
+          ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--index", "--whitespace=nowarn", "-"],
+          { ...gitOpts, input: String(priorDiffRes.stdout) },
+        );
+        if ((replayPriorRes?.status ?? 0) !== 0) {
+          throw new Error(
+            `Failed to mirror dirty target worktree diff into staging: ${replayPriorRes?.stderr || replayPriorRes?.stdout}`,
+          );
+        }
+      }
+      const targetUntrackedRes = exec("git", ["-C", targetDir, "ls-files", "--others", "--exclude-standard", "-z"], gitOpts);
+      if ((targetUntrackedRes?.status ?? 0) === 0) {
+        const rawTargetUntracked = String(targetUntrackedRes?.stdout || "")
+          .split("\0")
+          .map((s) => normalizeRelSafe(s))
+          .filter(Boolean);
+        const ignoreGlobs = [
+          ...DEFAULT_IGNORE_UNTRACKED_GLOBS,
+          ...(Array.isArray(lane?.ignoreUntrackedGlobs) ? lane.ignoreUntrackedGlobs : []),
+        ];
+        const { activeUntrackedPaths } = classifyUntrackedPaths(
+          targetDir,
+          rawTargetUntracked,
+          Array.isArray(lane?.readOnlyMounts) ? lane.readOnlyMounts : [],
+          ignoreGlobs,
+        );
+        for (const rel of activeUntrackedPaths) {
+          const srcAbs = path.join(targetDir, rel);
+          let lst = null;
+          try {
+            lst = lstatSync(srcAbs);
+          } catch {}
+          if (!lst) continue;
+          if (lst.isSymbolicLink()) {
+            const err = new Error(`SYMLINK_FORBIDDEN: lane worktree contains untracked symlink "${rel}"`);
+            err.code = "SYMLINK_FORBIDDEN";
+            err.paths = [rel];
+            throw err;
+          }
+          if (lst.isFile()) {
+            const dstAbs = path.join(stagingDir, rel);
+            mkdirSync(path.dirname(dstAbs), { recursive: true });
+            writeFileSync(dstAbs, readFileSync(srcAbs));
+          }
+        }
+      }
+
+      const applyStageRes = exec(
+        "git",
+        ["-C", stagingDir, "-c", "core.autocrlf=false", "apply", "--index", "--whitespace=nowarn", "-"],
+        { ...gitOpts, input: patchStr },
+      );
       const applyStageCode = applyStageRes?.status ?? applyStageRes?.exitCode ?? (applyStageRes?.error ? 1 : 0);
       if (applyStageRes?.error || applyStageCode !== 0) {
         throw new Error(
@@ -1405,10 +1480,11 @@ export function ingestCloudArtifact(
         exec,
       });
 
-      const promoteRes = exec("git", ["-C", targetDir, "apply", "--whitespace=nowarn", "-"], {
-        ...gitOpts,
-        input: patchStr,
-      });
+      const promoteRes = exec(
+        "git",
+        ["-C", targetDir, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"],
+        { ...gitOpts, input: patchStr },
+      );
       const promoteCode = promoteRes?.status ?? promoteRes?.exitCode ?? (promoteRes?.error ? 1 : 0);
       if (promoteRes?.error || promoteCode !== 0) {
         throw new Error(
@@ -1448,17 +1524,39 @@ export function ingestCloudArtifact(
       };
     }
 
-    // Branch mode inside staging worktree.
+    // Branch mode inside staging worktree: ALWAYS fetch fresh remote ref when the remote is configured
+    // so stale local refs can never shadow newer cloud worker commits.
     const cleanRemote = String(remote || "origin").trim();
+    const isExplicitRemoteRef =
+      cleanRef.startsWith(`refs/remotes/${cleanRemote}/`) ||
+      cleanRef.startsWith(`remotes/${cleanRemote}/`) ||
+      cleanRef.startsWith(`${cleanRemote}/`);
     let mergeTargetRef = cleanRef;
     if (!runner) {
-      const checkLocal = exec("git", ["-C", stagingDir, "rev-parse", "--verify", cleanRef], gitOpts);
-      if ((checkLocal?.status ?? 1) !== 0) {
-        const fetchRes = exec("git", ["-C", stagingDir, "fetch", cleanRemote, bareBranch], gitOpts);
-        if ((fetchRes?.status ?? 1) !== 0) {
-          throw new Error(`git fetch ${cleanRemote} ${bareBranch} failed: ${fetchRes?.stderr || fetchRes?.stdout}`);
+      const remoteCheck = exec("git", ["-C", stagingDir, "remote", "get-url", cleanRemote], gitOpts);
+      const hasConfiguredRemote = (remoteCheck?.status ?? 1) === 0 && String(remoteCheck?.stdout || "").trim().length > 0;
+      if (hasConfiguredRemote) {
+        const refspec = `+refs/heads/${bareBranch}:refs/remotes/${cleanRemote}/${bareBranch}`;
+        const fetchRes = exec("git", ["-C", stagingDir, "fetch", "--no-tags", cleanRemote, refspec], gitOpts);
+        if ((fetchRes?.status ?? 1) === 0) {
+          mergeTargetRef = "FETCH_HEAD";
+        } else {
+          const errText = String(fetchRes?.stderr || fetchRes?.stdout || "");
+          const missingOnRemote = /couldn't find remote ref/i.test(errText);
+          if (!isExplicitRemoteRef && missingOnRemote) {
+            const checkLocal = exec("git", ["-C", stagingDir, "rev-parse", "--verify", cleanRef], gitOpts);
+            if ((checkLocal?.status ?? 1) !== 0) {
+              throw new Error(`git fetch ${cleanRemote} ${bareBranch} failed: ${errText.trim()}`);
+            }
+          } else {
+            throw new Error(`git fetch ${cleanRemote} ${bareBranch} failed: ${errText.trim()}`);
+          }
         }
-        mergeTargetRef = "FETCH_HEAD";
+      } else {
+        const checkLocal = exec("git", ["-C", stagingDir, "rev-parse", "--verify", cleanRef], gitOpts);
+        if ((checkLocal?.status ?? 1) !== 0) {
+          throw new Error(`Cloud branch ref "${cleanRef}" not found locally and remote "${cleanRemote}" is not configured.`);
+        }
       }
     }
 
@@ -1467,7 +1565,7 @@ export function ingestCloudArtifact(
 
     const stageMergeRes = exec(
       "git",
-      ["-C", stagingDir, "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", mergeSha],
+      ["-C", stagingDir, "-c", "core.autocrlf=false", "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", mergeSha],
       gitOpts,
     );
     const stageMergeCode = stageMergeRes?.status ?? stageMergeRes?.exitCode ?? (stageMergeRes?.error ? 1 : 0);
@@ -1494,7 +1592,7 @@ export function ingestCloudArtifact(
     // Promote verified merge into lane worktree (abort cleanly on unexpected local dirty conflict).
     const promoteMergeRes = exec(
       "git",
-      ["-C", targetDir, "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", mergeSha],
+      ["-C", targetDir, "-c", "core.autocrlf=false", "-c", "user.name=Overdrive", "-c", "user.email=overdrive@local", "merge", "--no-ff", "--no-edit", mergeSha],
       gitOpts,
     );
     const promoteMergeCode = promoteMergeRes?.status ?? promoteMergeRes?.exitCode ?? (promoteMergeRes?.error ? 1 : 0);

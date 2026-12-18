@@ -20,6 +20,7 @@ import { listAdhdSessions, readAdhdSessionDetail, buildEscalationPacket, submitT
 import { getPodTournamentStatus, runPodTournament } from "./pod-tournament.mjs";
 import { extractTopologyFromAdhdSession } from "./topology-extractor.mjs";
 import { mergeTeamBriefIntoPool, readAccountPool, readTeamBrief, selectAssistantForRole } from "./assistants.mjs";
+import { runStitchIntake } from "./stitch-intake.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -34,9 +35,9 @@ async function tryImportOptional(relPath) {
 
 const PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS = `Overdrive v0.3.1 fuses Pod-Tournament ADHD deep thinking, mechanical contract freezes, zero-collision parallel swarm execution (globs + monolith ownedRegions), cloud/VM dispatch, and ratcheted cross-family verification into one closed loop (20 tools).
+const INSTRUCTIONS = `Overdrive v0.3.1 fuses Pod-Tournament ADHD deep thinking, Autonomous Stitch RSI Intake, mechanical contract freezes, zero-collision parallel swarm execution (globs + monolith ownedRegions), cloud/VM dispatch, and ratcheted cross-family verification into one closed loop (21 tools).
 Workflow:
-1. overdrive_status (includeAdhdSessions/includeRsi) & overdrive_assistants to inspect fleet health, stale-account warnings, and assistant brief windows.
+1. overdrive_status (includeAdhdSessions/includeRsi), overdrive_assistants, & overdrive_stitch_intake to inspect fleet health, stale-account warnings, assistant brief windows, and rank Stitch Boss-Fight candidates into disjoint parallel topologies + 1-click approval manifests.
 2. overdrive_pod_plan / overdrive_pod_run / overdrive_pod_status / overdrive_pod_extract to plan, execute, and fail-closed extract 1-40 thinker Pod-Tournament + 4-judge Apex topologies; then overdrive_create + overdrive_plan with sharedContracts, disjoint ownedGlobs/ownedRegions, ratchets, and gates.
 3. overdrive_freeze to lock HEAD SHA-256 contract hashes, provision isolated worktrees, and emit worker briefs.
 4. Dispatch lanes in parallel: use overdrive_cloud_spawn (supports dryRun: true and provider: "devin-vm" | "claude-cloud" | ...) and bring results back via overdrive_ingest_patch (SHA-256 verified, runs auditAndVerifyLane by default unless runVerify: false).
@@ -94,6 +95,7 @@ export const TOOLS = [
         missionId: str,
         routingMode: { type: "string", enum: ["single-harness", "playbook-auto", "mix-and-match"] },
         activeHarness: str,
+        privateHoldoutRef: { ...str, description: "Optional opaque coordinator-private holdout reference returned by overdrive_pod_run or overdrive_pod_extract." },
         sharedContracts: {
           type: "array",
           items: {
@@ -474,6 +476,30 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "overdrive_stitch_intake",
+    description: "Read a Stitch RSI pulse JSON + workspace manifest (+ optional Boss-Fight receipts dir), filter banlist leaks, deterministically rank P0/P1/HIGH candidates respecting CREATE_ASSETS vs CREATE_SUGGESTIONS autonomy, verify disjoint file/glob scopes via partition.mjs (serializing overlaps), probe aipc/fleet readiness, and emit a validated crash-resumable mission topology JSON + 1-click approval manifest.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pulsePath: { ...str, description: "Path to Stitch RSI pulse JSON (defaults to U:\\scratch\\stitch-rsi\\pulses\\latest.json on Windows)." },
+        manifestPath: { ...str, description: "Path to Stitch workspaces.json manifest." },
+        bossFightsDir: { ...str, description: "Optional directory of Boss-Fight receipts or cached Stitch insight JSON files." },
+        workspace: { ...str, description: "Optional workspace slug filter (single or comma-separated)." },
+        routingMode: { type: "string", enum: ["single-harness", "playbook-auto", "mix-and-match"] },
+        activeHarness: str,
+        maxLanes: { type: "number" },
+        includePrHarvests: bool,
+        includeLowPriority: bool,
+        skipAipcProbe: bool,
+        aipcTimeoutMs: { type: "number" },
+        outPath: { ...str, description: "Optional output path to write the crash-resumable intake JSON atomically." },
+        resumePath: { ...str, description: "Optional existing intake checkpoint JSON to resume from." },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
 ];
 
 export function createToolHandler(store, { fleetOverride } = {}) {
@@ -742,6 +768,23 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           repoRoot: args.repoRoot || null,
           applyGitReset: parseStrictBool(args.applyGitReset, false),
           missionId: args.missionId || null,
+        });
+      case "overdrive_stitch_intake":
+        return runStitchIntake({
+          ...(args.pulsePath ? { pulsePath: args.pulsePath } : {}),
+          ...(args.manifestPath ? { manifestPath: args.manifestPath } : {}),
+          ...(args.bossFightsDir ? { bossFightsDir: args.bossFightsDir } : {}),
+          ...(args.workspace ? { workspaceFilter: args.workspace } : {}),
+          ...(args.routingMode ? { routingMode: args.routingMode } : {}),
+          ...(args.activeHarness ? { activeHarness: args.activeHarness } : {}),
+          ...(Number.isFinite(args.maxLanes) ? { maxLanes: Math.trunc(args.maxLanes) } : {}),
+          ...(args.includePrHarvests !== undefined ? { includePrHarvests: parseStrictBool(args.includePrHarvests, false) } : {}),
+          ...(args.includeLowPriority !== undefined ? { includeLowPriority: parseStrictBool(args.includeLowPriority, false) } : {}),
+          ...(args.skipAipcProbe !== undefined ? { skipAipcProbe: parseStrictBool(args.skipAipcProbe, false) } : {}),
+          ...(Number.isFinite(args.aipcTimeoutMs) ? { aipcTimeoutMs: Math.trunc(args.aipcTimeoutMs) } : {}),
+          ...(args.outPath ? { outPath: args.outPath } : {}),
+          ...(args.resumePath ? { resumePath: args.resumePath } : {}),
+          ...(fleetOverride ? { fleet: fleetOverride } : {}),
         });
       default:
         throw new Error(`Unknown tool "${name}".`);
