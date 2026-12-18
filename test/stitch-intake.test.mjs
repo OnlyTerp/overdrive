@@ -1054,5 +1054,58 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     });
     assert.equal(migratedMismatch.resumeState.restoredFromCheckpoint, false);
     assert.equal(migratedMismatch.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
+
+    // Mixed legacy v1 checkpoint (2 completed lanes, only 1 retargeted): keeps unchanged lane completed and re-queues ONLY retargeted lane!
+    const mixedCpFile = path.join(legacyDir, "legacy-v1-mixed.json");
+    const mixedRunBase = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        { id: "mix-a", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "Mix A", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/a.mjs"] },
+        { id: "mix-b", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "Mix B", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/b.mjs"] },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+    });
+    const mixLaneA = mixedRunBase.waves[0].lanes.find((l) => l.candidateId === "mix-a").id;
+    const mixLaneB = mixedRunBase.waves[0].lanes.find((l) => l.candidateId === "mix-b").id;
+    const mixedLegacyHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          pulseCycle: SAMPLE_PULSE.cycle,
+          pulseEntryHash: SAMPLE_PULSE.entry_hash,
+          pulseTimestamp: SAMPLE_PULSE.timestamp,
+          rankedIds: [
+            { globs: ["src/a.mjs"], id: "mix-a", laneId: mixLaneA, ws: "adhd-overdrive" },
+            { globs: ["src/b.mjs"], id: "mix-b", laneId: mixLaneB, ws: "adhd-overdrive" },
+          ],
+          workspaces: [{ autonomy: "CREATE_ASSETS", slug: "adhd-overdrive" }],
+        }),
+        "utf8",
+      )
+      .digest("hex");
+    const mixedLegacyData = structuredClone(mixedRunBase);
+    mixedLegacyData.resumeState.checkpointVersion = 1;
+    mixedLegacyData.resumeState.intakeId = `stitch-intake-${mixedLegacyHash.slice(0, 12)}`;
+    mixedLegacyData.resumeState.completedLaneIds = [mixLaneA, mixLaneB];
+    writeFileSync(mixedCpFile, JSON.stringify(mixedLegacyData, null, 2), "utf8");
+
+    const migratedMixed = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        { id: "mix-a", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "Mix A", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/a.mjs"] },
+        { id: "mix-b", workspace: "adhd-overdrive", repo: "OnlyTerp/adhd", title: "Mix B", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/b.mjs"] },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: mixedCpFile,
+    });
+    assert.equal(migratedMixed.resumeState.restoredFromCheckpoint, true);
+    assert.deepEqual(migratedMixed.resumeState.completedLaneIds, [mixLaneA]);
+    assert.deepEqual(Object.keys(migratedMixed.missionTopologies), ["OnlyTerp/adhd"]);
+    assert.deepEqual(migratedMixed.missionTopologies["OnlyTerp/adhd"].lanes.map((l) => l.id), [mixLaneB]);
   });
 });

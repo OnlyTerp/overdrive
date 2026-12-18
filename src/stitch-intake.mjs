@@ -1356,7 +1356,7 @@ export async function runStitchIntake({
           const curRepo = currentRepoByLaneId.get(lid);
           return Boolean(savedRepo && curRepo && savedRepo === curRepo);
         });
-        if (verifiedCompleted.length === prevCompleted.length) {
+        if (verifiedCompleted.length > 0 || prevCompleted.length === 0) {
           priorResume = prev.resumeState;
           migratedLegacyCompleted = verifiedCompleted;
         }
