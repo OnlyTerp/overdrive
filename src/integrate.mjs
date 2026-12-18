@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { runWithCompute, withSlot } from "./compute.mjs";
 import { auditContracts, parseNameStatusZ } from "./diff.mjs";
@@ -15,9 +15,9 @@ import { mergeRegions, validateBaseSeams, verifyLaneRegionContainment } from "./
 import { validateRatchetResult } from "./ui-contracts.mjs";
 import {
   assertMutableRealMission,
+  classifyUntrackedPaths,
   cleanupWorktrees,
   DEFAULT_IGNORE_UNTRACKED_GLOBS,
-  isUntrackedIgnored,
   laneScratchEnv,
   mountReadOnlyJunctions,
   unmountAllJunctions,
@@ -91,7 +91,7 @@ function commitCleanOwnedWorktreeEdits(lane, m, extraIgnoreGlobs) {
   const wt = lane.worktreePath;
   if (!wt || !existsSync(wt)) return;
 
-  const porcelainRaw = gitText(wt, ["status", "--porcelain", "-z"]);
+  const porcelainRaw = gitText(wt, ["status", "--porcelain", "-uall", "-z"]);
   const dirty = parsePorcelainZ(porcelainRaw);
   if (dirty.length === 0) return;
 
@@ -100,26 +100,16 @@ function commitCleanOwnedWorktreeEdits(lane, m, extraIgnoreGlobs) {
     ...(Array.isArray(lane.ignoreUntrackedGlobs) ? lane.ignoreUntrackedGlobs : []),
     ...extraIgnoreGlobs,
   ];
+  const mounts = Array.isArray(lane.readOnlyMounts) ? lane.readOnlyMounts : [];
   const contractSet = new Set((m.contracts || []).map((c) => c.path));
   const regionPaths = new Set((lane.ownedRegions || []).map((r) => r.path));
+  const rawUntrackedPaths = [];
   const untrackedToAdd = [];
   let hasTrackedDirty = false;
 
   for (const item of dirty) {
     if (item.untracked) {
-      if (isUntrackedIgnored(item.path, ignoreGlobs)) {
-        // Ignored untracked artifacts must NEVER be staged.
-        continue;
-      }
-      if (contractSet.has(item.path)) {
-        throw new Error(`CONTRACT_TAMPERED: lane "${lane.id}" modified contract "${item.path}"`);
-      }
-      const inGlobs = fileMatchesAnyGlob(item.path, lane.ownedGlobs || []);
-      const inRegion = regionPaths.has(item.path);
-      if (!inGlobs && !inRegion) {
-        throw new Error(`SCOPE_VIOLATION: lane "${lane.id}" has uncommitted out-of-scope file "${item.path}"`);
-      }
-      untrackedToAdd.push(item.path);
+      rawUntrackedPaths.push(item.path);
     } else {
       hasTrackedDirty = true;
       for (const p of [item.path, item.oldPath].filter(Boolean)) {
@@ -131,6 +121,30 @@ function commitCleanOwnedWorktreeEdits(lane, m, extraIgnoreGlobs) {
         }
       }
     }
+  }
+
+  const { activeUntrackedPaths } = classifyUntrackedPaths(wt, rawUntrackedPaths, mounts, ignoreGlobs);
+  for (const p of activeUntrackedPaths) {
+    if (p.endsWith("/")) {
+      throw new Error(`SCOPE_VIOLATION: lane "${lane.id}" has collapsed directory entry "${p}"`);
+    }
+    if (contractSet.has(p)) {
+      throw new Error(`CONTRACT_TAMPERED: lane "${lane.id}" modified contract "${p}"`);
+    }
+    const inGlobs = fileMatchesAnyGlob(p, lane.ownedGlobs || []);
+    const inRegion = regionPaths.has(p);
+    if (!inGlobs && !inRegion) {
+      throw new Error(`SCOPE_VIOLATION: lane "${lane.id}" has uncommitted out-of-scope file "${p}"`);
+    }
+    const absPath = path.resolve(wt, p);
+    let lst = null;
+    try {
+      lst = lstatSync(absPath);
+    } catch {}
+    if (lst && lst.isDirectory() && !lst.isSymbolicLink()) {
+      throw new Error(`SCOPE_VIOLATION: lane "${lane.id}" refusing to stage directory path "${p}"`);
+    }
+    untrackedToAdd.push(p);
   }
 
   if (!hasTrackedDirty && untrackedToAdd.length === 0) return;
@@ -153,6 +167,161 @@ function commitCleanOwnedWorktreeEdits(lane, m, extraIgnoreGlobs) {
       `chore(overdrive): commit verified lane ${lane.id}`,
     ]);
   }
+}
+
+function resolveHoldoutExecutionOptions(spec, integrateWt, baseScratchEnv, label) {
+  const mergedEnv = { ...baseScratchEnv };
+  if (spec.holdoutEnv !== undefined) {
+    if (!spec.holdoutEnv || typeof spec.holdoutEnv !== "object" || Array.isArray(spec.holdoutEnv)) {
+      throw new Error(`HOLDOUT_ENV_INVALID: ${label} holdoutEnv must be a plain object.`);
+    }
+    for (const [k, v] of Object.entries(spec.holdoutEnv)) {
+      if (!k || typeof k !== "string") {
+        throw new Error(`HOLDOUT_ENV_INVALID: ${label} holdoutEnv contains an invalid key.`);
+      }
+      if (v === null || v === undefined || typeof v === "object") {
+        throw new Error(`HOLDOUT_ENV_INVALID: ${label} holdoutEnv.${k} must be a primitive value.`);
+      }
+      mergedEnv[k] = String(v);
+    }
+  }
+
+  let resolvedCwd = integrateWt;
+  if (spec.holdoutCwd !== undefined) {
+    if (typeof spec.holdoutCwd !== "string" || !spec.holdoutCwd.trim()) {
+      throw new Error(`HOLDOUT_CWD_INVALID: ${label} holdoutCwd must be a non-empty string.`);
+    }
+    const candidate = path.isAbsolute(spec.holdoutCwd)
+      ? path.resolve(spec.holdoutCwd)
+      : path.resolve(integrateWt, spec.holdoutCwd);
+    if (!existsSync(candidate) || !statSync(candidate).isDirectory()) {
+      throw new Error(`HOLDOUT_CWD_MISSING: ${label} configured holdoutCwd directory does not exist.`);
+    }
+    resolvedCwd = candidate;
+  }
+
+  return { cwd: resolvedCwd, env: mergedEnv };
+}
+
+function makeHoldoutFailureResult(spec, violation, exitCode = 1) {
+  return {
+    ok: false,
+    exitCode: Number.isInteger(exitCode) ? exitCode : 1,
+    metrics: {},
+    baseline: {},
+    deltas: {},
+    violations: [violation],
+    violation,
+    coveragePassed: false,
+    holdoutConfigured: true,
+    holdoutPassed: false,
+    nonce: null,
+    spec: stripPrivateRatchetFields(spec),
+  };
+}
+
+/**
+ * Shared fail-closed holdout execution and ratchet evaluation helper used across
+ * gate, lane, and standalone mission holdouts during Stage 6 integration.
+ */
+async function executeAndEvaluateRatchetWithHoldout({
+  spec,
+  label,
+  scratchKey,
+  runHoldouts,
+  offload,
+  integrateWt,
+  mission,
+  timeoutMs,
+  computeRunner,
+  lockDir,
+  aipcScript,
+  devinBridge,
+  primaryStdout = "",
+  primaryExitCode = 0,
+  primaryMetrics = null,
+  runPrimaryFn = null,
+  useHoldoutAsPrimaryMetrics = false,
+}) {
+  const hasPublicMetrics = Array.isArray(spec.metrics) && spec.metrics.length > 0;
+  const hasHoldoutRules = spec.holdoutMetrics !== undefined || spec.holdoutMetricsSpec !== undefined;
+
+  let holdoutExitCode = null;
+  let holdoutMetrics = null;
+  if (runHoldouts) {
+    const hasHoldoutExecConfig =
+      spec.holdoutCmd !== undefined || spec.holdoutEnv !== undefined || spec.holdoutCwd !== undefined;
+    if (hasHoldoutExecConfig) {
+      const baseScratch = laneScratchEnv(mission.slug || mission.id, scratchKey);
+      let execOpts;
+      try {
+        execOpts = resolveHoldoutExecutionOptions(spec, integrateWt, baseScratch, label);
+      } catch (err) {
+        return makeHoldoutFailureResult(spec, err?.message || String(err), primaryExitCode || 1);
+      }
+      if (spec.holdoutCmd !== undefined) {
+        if (typeof spec.holdoutCmd !== "string" || !spec.holdoutCmd.trim()) {
+          return makeHoldoutFailureResult(
+            spec,
+            `HOLDOUT_SPEC_INVALID: ${label} holdoutCmd must be a non-empty string.`,
+            1,
+          );
+        }
+        const hRes = await runWithCompute(spec.holdoutCmd, {
+          cwd: execOpts.cwd,
+          offload: offload || "auto",
+          timeoutMs,
+          env: execOpts.env,
+          runner: computeRunner,
+          lockDir,
+          aipcScript,
+          devinBridge,
+        });
+        holdoutExitCode = hRes.exitCode;
+        const ext = extractOverdriveMetrics(hRes.stdout);
+        if (ext.ok) {
+          holdoutMetrics = ext.metrics;
+        } else if (hRes.exitCode === 0 && (hasHoldoutRules || ext.code !== "METRICS_MISSING")) {
+          const msg = ext.error || `METRICS_INVALID_JSON: ${label} holdout emitted invalid metrics`;
+          return makeHoldoutFailureResult(spec, msg, 0);
+        }
+      } else if (hasHoldoutRules) {
+        return makeHoldoutFailureResult(
+          spec,
+          `HOLDOUT_SPEC_INVALID: ${label} configures holdoutMetrics/holdoutMetricsSpec without holdoutCmd.`,
+          0,
+        );
+      }
+    } else if (hasHoldoutRules) {
+      return makeHoldoutFailureResult(
+        spec,
+        `HOLDOUT_SPEC_INVALID: ${label} configures holdoutMetrics/holdoutMetricsSpec without holdoutCmd.`,
+        0,
+      );
+    }
+  }
+
+  let resolvedPrimaryStdout = primaryStdout;
+  let resolvedPrimaryExit = primaryExitCode;
+  let resolvedPrimaryMetrics = primaryMetrics;
+
+  if (hasPublicMetrics) {
+    if (useHoldoutAsPrimaryMetrics) {
+      resolvedPrimaryMetrics = holdoutMetrics || {};
+    } else if (!resolvedPrimaryMetrics && typeof runPrimaryFn === "function") {
+      const pRes = await runPrimaryFn();
+      resolvedPrimaryStdout = pRes.stdout;
+      resolvedPrimaryExit = pRes.exitCode;
+    }
+  }
+
+  return evaluateRatchet(spec, {
+    stdout: resolvedPrimaryStdout,
+    exitCode: resolvedPrimaryExit,
+    metrics: resolvedPrimaryMetrics,
+    holdoutExitCode,
+    holdoutMetrics,
+  });
 }
 
 function combineRatchetResults(results) {
@@ -266,6 +435,7 @@ export async function integrateMission(
         ...l,
         ownedRegions: cfg.ownedRegions ?? l.ownedRegions ?? [],
         ignoreUntrackedGlobs: cfg.ignoreUntrackedGlobs ?? l.ignoreUntrackedGlobs ?? [],
+        readOnlyMounts: cfg.readOnlyMounts ?? l.readOnlyMounts ?? [],
         ratchet: cfg.ratchet ?? l.ratchet ?? null,
       };
     });
@@ -344,9 +514,9 @@ export async function integrateMission(
         }
       }
 
-      // 3. Check repoRoot has no dirty tracked files overlapping lane changes if promoteToRepoRoot.
+      // 3. Check repoRoot has no dirty tracked or untracked files overlapping lane changes if promoteToRepoRoot.
       if (promoteToRepoRoot) {
-        const repoDirty = parsePorcelainZ(gitText(m.repoRoot, ["status", "--porcelain", "-z"]));
+        const repoDirty = parsePorcelainZ(gitText(m.repoRoot, ["status", "--porcelain", "-uall", "-z"]));
         const overlapping = repoDirty.filter((d) => {
           const hit = allTouchedByLanes.has(d.path) || (d.oldPath && allTouchedByLanes.has(d.oldPath));
           if (!hit) return false;
@@ -539,51 +709,25 @@ export async function integrateMission(
             ? { ...(gate.ratchet || {}), ...(gateHoldout || {}) }
             : null;
 
-          let gateHoldoutExit = null;
-          let gateHoldoutMetrics = null;
-          if (runHoldouts && gateRatchetSpec?.holdoutCmd) {
-            const hRes = await runWithCompute(gateRatchetSpec.holdoutCmd, {
-              cwd: integrateWt,
-              offload: gate.offload || "auto",
-              timeoutMs,
-              env: gateScratch,
-              runner: computeRunner,
-              lockDir,
-              aipcScript,
-              devinBridge,
-            });
-            gateHoldoutExit = hRes.exitCode;
-            const ext = extractOverdriveMetrics(hRes.stdout);
-            if (ext.ok) gateHoldoutMetrics = ext.metrics;
-            else if (hRes.exitCode === 0 && (gateRatchetSpec.holdoutMetrics || gateRatchetSpec.holdoutMetricsSpec || ext.code !== "METRICS_MISSING")) {
-              throw new Error(ext.error || `METRICS_INVALID_JSON: gate "${gate.id}" holdout emitted invalid metrics`);
-            }
-          }
-
           let gateRatchet = null;
           let gateOk = execRes.exitCode === 0;
           if (gateRatchetSpec) {
-            if (Array.isArray(gateRatchetSpec.metrics) && gateRatchetSpec.metrics.length > 0) {
-              gateRatchet = evaluateRatchet(gateRatchetSpec, {
-                stdout: execRes.stdout,
-                exitCode: execRes.exitCode,
-                holdoutExitCode: gateHoldoutExit,
-                holdoutMetrics: gateHoldoutMetrics,
-              });
-            } else {
-              gateRatchet = {
-                ok: gateHoldoutExit === null || gateHoldoutExit === 0,
-                exitCode: execRes.exitCode,
-                metrics: gateHoldoutMetrics || {},
-                baseline: {},
-                deltas: {},
-                violations: gateHoldoutExit !== null && gateHoldoutExit !== 0 ? [`HOLDOUT_FAILED: exit ${gateHoldoutExit}`] : [],
-                violation: gateHoldoutExit !== null && gateHoldoutExit !== 0 ? `HOLDOUT_FAILED: exit ${gateHoldoutExit}` : null,
-                holdoutConfigured: Boolean(gateRatchetSpec.holdoutCmd || gateRatchetSpec.holdoutMetrics || gateRatchetSpec.holdoutMetricsSpec),
-                holdoutPassed: gateHoldoutExit === null ? null : gateHoldoutExit === 0,
-                spec: stripPrivateRatchetFields(gateRatchetSpec),
-              };
-            }
+            gateRatchet = await executeAndEvaluateRatchetWithHoldout({
+              spec: gateRatchetSpec,
+              label: `gate "${gate.id}"`,
+              scratchKey: `integrate-gate-${gate.id}`,
+              runHoldouts,
+              offload: gate.offload || "auto",
+              integrateWt,
+              mission: m,
+              timeoutMs,
+              computeRunner,
+              lockDir,
+              aipcScript,
+              devinBridge,
+              primaryStdout: execRes.stdout,
+              primaryExitCode: execRes.exitCode,
+            });
             ratchetChecks.push(gateRatchet);
             if (!gateRatchet.ok) gateOk = false;
           }
@@ -630,36 +774,23 @@ export async function integrateMission(
             : null;
         if (!combinedSpec) continue;
 
-        let holdoutExitCode = null;
-        let holdoutMetrics = null;
-        if (runHoldouts && combinedSpec.holdoutCmd) {
-          const hScratch = laneScratchEnv(m.slug || m.id, `integrate-holdout-${lane.id}`);
-          const hRes = await runWithCompute(combinedSpec.holdoutCmd, {
-            cwd: integrateWt,
-            offload: lane.offload || "auto",
-            timeoutMs,
-            env: hScratch,
-            runner: computeRunner,
-            lockDir,
-            aipcScript,
-            devinBridge,
-          });
-          holdoutExitCode = hRes.exitCode;
-          const ext = extractOverdriveMetrics(hRes.stdout);
-          if (ext.ok) holdoutMetrics = ext.metrics;
-          else if (hRes.exitCode === 0 && (combinedSpec.holdoutMetrics || combinedSpec.holdoutMetricsSpec || ext.code !== "METRICS_MISSING")) {
-            throw new Error(ext.error || `METRICS_INVALID_JSON: lane "${lane.id}" holdout emitted invalid metrics`);
-          }
-        }
-
-        let evalRes;
-        if (Array.isArray(combinedSpec.metrics) && combinedSpec.metrics.length > 0) {
-          let primaryMetrics = lane.lastVerify?.ratchet?.metrics || null;
-          let primaryStdout = "";
-          let primaryExit = 0;
-          if (!primaryMetrics) {
+        const evalRes = await executeAndEvaluateRatchetWithHoldout({
+          spec: combinedSpec,
+          label: `lane "${lane.id}"`,
+          scratchKey: `integrate-holdout-${lane.id}`,
+          runHoldouts,
+          offload: lane.offload || "auto",
+          integrateWt,
+          mission: m,
+          timeoutMs,
+          computeRunner,
+          lockDir,
+          aipcScript,
+          devinBridge,
+          primaryMetrics: lane.lastVerify?.ratchet?.metrics || null,
+          runPrimaryFn: async () => {
             const lScratch = laneScratchEnv(m.slug || m.id, `integrate-lane-${lane.id}`);
-            const lRes = await runWithCompute(lane.verifyCmd, {
+            return runWithCompute(lane.verifyCmd, {
               cwd: integrateWt,
               offload: lane.offload || "auto",
               timeoutMs,
@@ -669,31 +800,8 @@ export async function integrateMission(
               aipcScript,
               devinBridge,
             });
-            primaryStdout = lRes.stdout;
-            primaryExit = lRes.exitCode;
-          }
-          evalRes = evaluateRatchet(combinedSpec, {
-            stdout: primaryStdout,
-            exitCode: primaryExit,
-            metrics: primaryMetrics,
-            holdoutExitCode,
-            holdoutMetrics,
-          });
-        } else {
-          const okHoldout = holdoutExitCode === null || holdoutExitCode === 0;
-          evalRes = {
-            ok: okHoldout,
-            exitCode: holdoutExitCode ?? 0,
-            metrics: holdoutMetrics || {},
-            baseline: {},
-            deltas: {},
-            violations: okHoldout ? [] : [`HOLDOUT_FAILED: lane "${lane.id}" holdout exited with ${holdoutExitCode}`],
-            violation: okHoldout ? null : `HOLDOUT_FAILED: lane "${lane.id}" holdout exited with ${holdoutExitCode}`,
-            holdoutConfigured: Boolean(combinedSpec.holdoutCmd || combinedSpec.holdoutMetrics || combinedSpec.holdoutMetricsSpec),
-            holdoutPassed: holdoutExitCode === null ? null : okHoldout,
-            spec: stripPrivateRatchetFields(combinedSpec),
-          };
-        }
+          },
+        });
 
         ratchetChecks.push(evalRes);
         if (!evalRes.ok) {
@@ -703,51 +811,28 @@ export async function integrateMission(
 
       if (runHoldouts) {
         for (const [k, spec] of Object.entries(holdoutMap)) {
-          if (consumedHoldoutKeys.has(k) || !spec || typeof spec !== "object") continue;
-          let hExit = null;
-          let hMetrics = null;
-          if (spec.holdoutCmd) {
-            const mScratch = laneScratchEnv(m.slug || m.id, `integrate-holdout-${k}`);
-            const hRes = await runWithCompute(spec.holdoutCmd, {
-              cwd: integrateWt,
-              offload: spec.offload || "auto",
-              timeoutMs,
-              env: mScratch,
-              runner: computeRunner,
-              lockDir,
-              aipcScript,
-              devinBridge,
-            });
-            hExit = hRes.exitCode;
-            const ext = extractOverdriveMetrics(hRes.stdout);
-            if (ext.ok) hMetrics = ext.metrics;
-            else if (hRes.exitCode === 0 && (spec.holdoutMetrics || spec.holdoutMetricsSpec || ext.code !== "METRICS_MISSING")) {
-              throw new Error(ext.error || `METRICS_INVALID_JSON: holdout "${k}" emitted invalid metrics`);
-            }
+          if (consumedHoldoutKeys.has(k)) continue;
+          if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+            const badRes = makeHoldoutFailureResult({}, `HOLDOUT_SPEC_INVALID: holdout "${k}" must be a plain object.`, 1);
+            ratchetChecks.push(badRes);
+            throw new Error(badRes.violation);
           }
-          let evalRes;
-          if (Array.isArray(spec.metrics) && spec.metrics.length > 0) {
-            evalRes = evaluateRatchet(spec, {
-              exitCode: 0,
-              metrics: hMetrics || {},
-              holdoutExitCode: hExit,
-              holdoutMetrics: hMetrics,
-            });
-          } else {
-            const okHoldout = hExit === null || hExit === 0;
-            evalRes = {
-              ok: okHoldout,
-              exitCode: hExit ?? 0,
-              metrics: hMetrics || {},
-              baseline: {},
-              deltas: {},
-              violations: okHoldout ? [] : [`HOLDOUT_FAILED: "${k}" exited with ${hExit}`],
-              violation: okHoldout ? null : `HOLDOUT_FAILED: "${k}" exited with ${hExit}`,
-              holdoutConfigured: Boolean(spec.holdoutCmd || spec.holdoutMetrics || spec.holdoutMetricsSpec),
-              holdoutPassed: hExit === null ? null : okHoldout,
-              spec: stripPrivateRatchetFields(spec),
-            };
-          }
+          const evalRes = await executeAndEvaluateRatchetWithHoldout({
+            spec,
+            label: `holdout "${k}"`,
+            scratchKey: `integrate-holdout-${k}`,
+            runHoldouts: true,
+            offload: spec.offload || "auto",
+            integrateWt,
+            mission: m,
+            timeoutMs,
+            computeRunner,
+            lockDir,
+            aipcScript,
+            devinBridge,
+            primaryExitCode: 0,
+            useHoldoutAsPrimaryMetrics: true,
+          });
           ratchetChecks.push(evalRes);
           if (!evalRes.ok) {
             throw new Error(evalRes.violation || `HOLDOUT_FAILED: "${k}" failed`);

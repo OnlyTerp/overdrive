@@ -39,7 +39,7 @@ Workflow:
 1. overdrive_status (includeAdhdSessions/includeRsi) & overdrive_assistants to inspect fleet health, stale-account warnings, and assistant brief windows.
 2. overdrive_pod_plan / overdrive_pod_run / overdrive_pod_status / overdrive_pod_extract to plan, execute, and fail-closed extract 1-40 thinker Pod-Tournament + 4-judge Apex topologies; then overdrive_create + overdrive_plan with sharedContracts, disjoint ownedGlobs/ownedRegions, ratchets, and gates.
 3. overdrive_freeze to lock HEAD SHA-256 contract hashes, provision isolated worktrees, and emit worker briefs.
-4. Dispatch lanes in parallel: use overdrive_cloud_spawn (supports dryRun: true and provider: "devin-vm" | "claude-cloud" | ...) and bring results back via overdrive_ingest_patch (SHA-256 verified, optional runVerify: true).
+4. Dispatch lanes in parallel: use overdrive_cloud_spawn (supports dryRun: true and provider: "devin-vm" | "claude-cloud" | ...) and bring results back via overdrive_ingest_patch (SHA-256 verified, runs auditAndVerifyLane by default unless runVerify: false).
 5. Verify finished lanes with overdrive_verify, run overdrive_gate or atomic trial-merge overdrive_integrate (laneIds, gateId, cleanupWorktrees), and use overdrive_escalate on genuine architecture failures.
 6. Self-improve strictly locally with overdrive_rsi_scan -> overdrive_rsi_cycle -> overdrive_rsi_audit (challenge-bound, commit-bound cross-family model receipt required) -> overdrive_rsi_promote / overdrive_rsi_rollback.`;
 
@@ -249,7 +249,7 @@ export const TOOLS = [
   },
   {
     name: "overdrive_ingest_patch",
-    description: "Ingest and SHA-256 verify a .patch output from a cloud/VM lane into the lane branch or worktree, optionally running lane verification.",
+    description: "Ingest and SHA-256 verify a .patch or cloud/* branch output into the provisioned lane worktree, running lane verification by default (set runVerify: false to skip).",
     inputSchema: {
       type: "object",
       properties: {
@@ -260,7 +260,7 @@ export const TOOLS = [
         patchText: str,
         expectedSha256: str,
         remote: str,
-        runVerify: bool,
+        runVerify: { ...bool, description: "Default true. Run auditAndVerifyLane after ingestion." },
         runCmd: bool,
         timeoutMs: { type: "number" },
       },
@@ -600,7 +600,7 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           expectedSha256: args.expectedSha256,
           remote: args.remote,
         });
-        if (ingested?.ok !== false && parseStrictBool(args.runVerify, false)) {
+        if (ingested?.ok !== false && parseStrictBool(args.runVerify, true)) {
           const verifyOut = auditAndVerifyLane(store, args.missionId, args.laneId, {
             runCmd: args.runCmd !== undefined ? parseStrictBool(args.runCmd, true) : true,
             ...(Number.isFinite(args.timeoutMs) ? { timeoutMs: args.timeoutMs } : {}),

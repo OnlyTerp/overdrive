@@ -239,7 +239,7 @@ export function isUntrackedIgnored(relPath, ignoreGlobs = []) {
   return false;
 }
 
-function isDeclaredMountedJunction(targetDir, relPath, mounts = []) {
+export function isDeclaredMountedJunction(targetDir, relPath, mounts = []) {
   if (!Array.isArray(mounts) || mounts.length === 0) return false;
   let norm;
   try {
@@ -247,18 +247,43 @@ function isDeclaredMountedJunction(targetDir, relPath, mounts = []) {
   } catch {
     return false;
   }
+  const rootAbs = path.resolve(targetDir);
   for (const m of mounts) {
     if (!m?.target || !m?.source) continue;
     try {
       const mTarget = normalizeRelPattern(m.target);
       if (norm !== mTarget && !norm.startsWith(mTarget + "/")) continue;
-      const linkAbs = path.resolve(targetDir, mTarget);
+      const linkAbs = path.resolve(rootAbs, mTarget);
+      if (linkAbs !== rootAbs && !linkAbs.startsWith(rootAbs + path.sep)) continue;
       const lst = lstatSync(linkAbs);
       if (!lst.isSymbolicLink()) continue;
       if (realpathSync(linkAbs) === realpathSync(path.resolve(m.source))) return true;
     } catch {}
   }
   return false;
+}
+
+/**
+ * Classify untracked repo-relative paths using identical declared read-only mount
+ * and ignore-glob filtering across Stage 4 verification and Stage 6 integration.
+ */
+export function classifyUntrackedPaths(targetDir, rawPaths = [], mounts = [], ignoreGlobs = []) {
+  const ignoredUntrackedFiles = [];
+  const activeUntrackedPaths = [];
+  for (const raw of Array.isArray(rawPaths) ? rawPaths : []) {
+    const p = String(raw || "").trim().replaceAll("\\", "/");
+    if (!p) continue;
+    if (isDeclaredMountedJunction(targetDir, p, mounts)) {
+      ignoredUntrackedFiles.push(p);
+      continue;
+    }
+    if (isUntrackedIgnored(p, ignoreGlobs)) {
+      ignoredUntrackedFiles.push(p);
+      continue;
+    }
+    activeUntrackedPaths.push(p);
+  }
+  return { ignoredUntrackedFiles, activeUntrackedPaths };
 }
 
 function tryGit(cwd, args) {
@@ -616,19 +641,12 @@ export function auditAndVerifyLane(
     .map((s) => s.trim().replaceAll("\\", "/"))
     .filter(Boolean);
 
-  const ignoredUntrackedFiles = [];
-  const untrackedPaths = [];
-  for (const p of rawUntrackedPaths) {
-    if (isDeclaredMountedJunction(targetDir, p, effectiveMounts)) {
-      ignoredUntrackedFiles.push(p);
-      continue;
-    }
-    if (isUntrackedIgnored(p, effectiveIgnoreUntracked)) {
-      ignoredUntrackedFiles.push(p);
-      continue;
-    }
-    untrackedPaths.push(p);
-  }
+  const { ignoredUntrackedFiles, activeUntrackedPaths: untrackedPaths } = classifyUntrackedPaths(
+    targetDir,
+    rawUntrackedPaths,
+    effectiveMounts,
+    effectiveIgnoreUntracked,
+  );
 
   const changedFiles = Array.from(new Set([...parsedEntries.map((e) => e.path), ...untrackedPaths]));
   const allTouchedPaths = Array.from(

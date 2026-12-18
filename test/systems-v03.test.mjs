@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -14,6 +15,7 @@ import { acquireSlot, isPidAlive, runWithCompute, withSlot } from "../src/comput
 import { integrateMission } from "../src/integrate.mjs";
 import { createToolHandler } from "../src/mcp.mjs";
 import {
+  evaluateHoldoutChecks,
   evaluateRatchet,
   extractOverdriveMetrics,
   loadPrivateHoldout,
@@ -33,8 +35,10 @@ import { validateRatchetResult, validateRatchetSpec } from "../src/ui-contracts.
 import {
   auditAndVerifyLane,
   buildLaneBrief,
+  classifyUntrackedPaths,
   cleanupWorktrees,
   DEFAULT_IGNORE_UNTRACKED_GLOBS,
+  isDeclaredMountedJunction,
   laneScratchEnv,
   mountReadOnlyJunctions,
   provisionWorktrees,
@@ -1103,5 +1107,361 @@ describe("v0.3.0 atomic integrateMission (-integrate, seam merge, holdouts & neg
     assert.equal(okGate.result.ok, true);
     assert.equal(okGate.mission.state, "completed");
     assert.equal(existsSync(wtA), false);
+  });
+});
+
+describe("v0.3.1 Wave 2: shared untracked classifier across Stage 4 & Stage 6 (P1_42936f68)", () => {
+  it("integrates lanes with readOnlyMounts, new subdirs under narrower globs, and excludes ignored .log files from HEAD", async () => {
+    const repo = initMonolithRepo();
+    const dataDir = makeTempDir("w2-cls-data");
+    const wtBase = makeTempDir("w2-cls-wt");
+    const lockDir = makeTempDir("w2-cls-locks");
+    const privDir = makeTempDir("w2-cls-priv");
+    const scratchBase = makeTempDir("w2-cls-scratch");
+    const sharedMount = makeTempDir("w2-cls-mount");
+    setTempEnv("OVERDRIVE_WT_ROOT", wtBase);
+    setTempEnv("OVERDRIVE_LOCK_DIR", lockDir);
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+    setTempEnv("OVERDRIVE_SCRATCH_DIR_BASE", scratchBase);
+    setTempEnv("OVERDRIVE_DISABLE_AIPC", "1");
+
+    writeFileSync(path.join(sharedMount, "asset.txt"), "MOUNT_DATA\n", "utf8");
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Classifier Positive", goal: "Mounts, narrower globs, ignored logs", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "sub-lane",
+          title: "Sub Lane",
+          ownedGlobs: ["src/sub/*.js"],
+          offload: "local",
+          readOnlyMounts: [{ source: sharedMount, target: "vendor/shared" }],
+          verifyCmd: "node -e \"console.log('SUB_OK')\"",
+        },
+        {
+          id: "auth-lane",
+          title: "Auth Lane",
+          ownedGlobs: ["src/auth/**"],
+          offload: "local",
+          verifyCmd: "node -e \"console.log('AUTH_OK')\"",
+        },
+      ],
+    });
+    store.freezeContracts(m.id);
+    const { mission: swarming } = provisionWorktrees(store, m.id);
+    const subWt = swarming.lanes.find((l) => l.id === "sub-lane").worktreePath;
+    const authWt = swarming.lanes.find((l) => l.id === "auth-lane").worktreePath;
+
+    // Direct export check on isDeclaredMountedJunction & classifyUntrackedPaths
+    assert.equal(isDeclaredMountedJunction(subWt, "vendor/shared/asset.txt", [{ source: sharedMount, target: "vendor/shared" }]), true);
+    const classified = classifyUntrackedPaths(
+      subWt,
+      ["vendor/shared/asset.txt", "src/sub/new.js", "src/sub/debug.log"],
+      [{ source: sharedMount, target: "vendor/shared" }],
+      DEFAULT_IGNORE_UNTRACKED_GLOBS,
+    );
+    assert.deepEqual(classified.ignoredUntrackedFiles, ["vendor/shared/asset.txt", "src/sub/debug.log"]);
+    assert.deepEqual(classified.activeUntrackedPaths, ["src/sub/new.js"]);
+
+    // 1. Narrower glob lane creates new subdirectory src/sub/new.js (uncommitted!) + has declared readOnlyMounts
+    mkdirSync(path.join(subWt, "src", "sub"), { recursive: true });
+    writeFileSync(path.join(subWt, "src", "sub", "new.js"), "export const subNew = 42;\n", "utf8");
+
+    // 2. Auth lane creates new dir src/auth/newdir/ with ok.js + ignored secret-debug.log (uncommitted!)
+    mkdirSync(path.join(authWt, "src", "auth", "newdir"), { recursive: true });
+    writeFileSync(path.join(authWt, "src", "auth", "newdir", "ok.js"), "export const authOk = true;\n", "utf8");
+    writeFileSync(path.join(authWt, "src", "auth", "newdir", "secret-debug.log"), "DO_NOT_COMMIT_ME\n", "utf8");
+
+    assert.equal(auditAndVerifyLane(store, m.id, "sub-lane").result.ok, true);
+    assert.equal(auditAndVerifyLane(store, m.id, "auth-lane").result.ok, true);
+
+    const integrated = await integrateMission(store, m.id, {
+      lanesConfig: {
+        "sub-lane": { readOnlyMounts: [{ source: sharedMount, target: "vendor/shared" }] },
+      },
+    });
+    assert.equal(integrated.ok, true, integrated.error);
+    assert.equal(integrated.fastForwarded, true);
+
+    // Verify HEAD contains src/sub/new.js & src/auth/newdir/ok.js, NEVER vendor/shared or secret-debug.log
+    const headFiles = runGit(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.split(/\r?\n/).filter(Boolean);
+    assert.ok(headFiles.includes("src/sub/new.js"), "src/sub/new.js must be committed to HEAD");
+    assert.ok(headFiles.includes("src/auth/newdir/ok.js"), "src/auth/newdir/ok.js must be committed to HEAD");
+    assert.equal(headFiles.some((f) => f.includes("secret-debug.log")), false, "ignored .log must be excluded from HEAD");
+    assert.equal(headFiles.some((f) => f.startsWith("vendor/shared")), false, "mounted junction must never be committed");
+    assert.equal(runGit(repo, "status", "--porcelain").stdout.trim(), "");
+    assert.equal(readFileSync(path.join(sharedMount, "asset.txt"), "utf8"), "MOUNT_DATA\n");
+
+    cleanupWorktrees(store, m.id);
+  });
+
+  it("fails closed on mount spoofing, unowned sibling files, and overlapping untracked files in new repoRoot directories", async () => {
+    const repo = initMonolithRepo();
+    const initialHead = runGit(repo, "rev-parse", "HEAD").stdout.trim();
+    const dataDir = makeTempDir("w2-neg-data");
+    const wtBase = makeTempDir("w2-neg-wt");
+    const lockDir = makeTempDir("w2-neg-locks");
+    const privDir = makeTempDir("w2-neg-priv");
+    const scratchBase = makeTempDir("w2-neg-scratch");
+    const declaredMount = makeTempDir("w2-neg-mount-ok");
+    const undeclaredMount = makeTempDir("w2-neg-mount-evil");
+    setTempEnv("OVERDRIVE_WT_ROOT", wtBase);
+    setTempEnv("OVERDRIVE_LOCK_DIR", lockDir);
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+    setTempEnv("OVERDRIVE_SCRATCH_DIR_BASE", scratchBase);
+    setTempEnv("OVERDRIVE_DISABLE_AIPC", "1");
+
+    writeFileSync(path.join(declaredMount, "legit.txt"), "OK\n", "utf8");
+    writeFileSync(path.join(undeclaredMount, "evil.txt"), "EVIL\n", "utf8");
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Classifier Negative Controls", goal: "Reject spoofed mounts, siblings, overlap", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "sub",
+          title: "Sub",
+          ownedGlobs: ["src/sub/*.js"],
+          offload: "local",
+          readOnlyMounts: [{ source: declaredMount, target: "vendor/shared" }],
+          verifyCmd: "node -e \"console.log('OK')\"",
+        },
+      ],
+    });
+    store.freezeContracts(m.id);
+    const { mission: swarming } = provisionWorktrees(store, m.id);
+    const subWt = swarming.lanes[0].worktreePath;
+
+    // Create legitimate owned file in new subdir and verify lane first so Stage 6 runs commitCleanOwnedWorktreeEdits
+    mkdirSync(path.join(subWt, "src", "sub"), { recursive: true });
+    writeFileSync(path.join(subWt, "src", "sub", "new.js"), "export const ok = 1;\n", "utf8");
+    assert.equal(auditAndVerifyLane(store, m.id, "sub").result.ok, true);
+
+    // Negative Control 1a: Replace declared mount symlink with a REAL file -> SCOPE_VIOLATION
+    unmountJunctionSafe(path.join(subWt, "vendor", "shared"));
+    writeFileSync(path.join(subWt, "vendor", "shared"), "spoofed real file\n", "utf8");
+    const spoofReal = await integrateMission(store, m.id);
+    assert.equal(spoofReal.ok, false);
+    assert.match(spoofReal.error, /SCOPE_VIOLATION/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    rmSync(path.join(subWt, "vendor", "shared"), { force: true });
+
+    // Negative Control 1b: Replace declared mount with symlink to UNDECLARED source -> SCOPE_VIOLATION
+    symlinkSync(undeclaredMount, path.join(subWt, "vendor", "shared"), process.platform === "win32" ? "junction" : "dir");
+    const spoofLink = await integrateMission(store, m.id);
+    assert.equal(spoofLink.ok, false);
+    assert.match(spoofLink.error, /SCOPE_VIOLATION/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    unmountJunctionSafe(path.join(subWt, "vendor", "shared"));
+    mountReadOnlyJunctions(subWt, [{ source: declaredMount, target: "vendor/shared" }]);
+
+    // Negative Control 2: Unowned sibling file beside declared mount OR beside owned file in new dir -> SCOPE_VIOLATION
+    writeFileSync(path.join(subWt, "vendor", "sneaky.js"), "export const sneaky = 1;\n", "utf8");
+    const siblingMountFail = await integrateMission(store, m.id);
+    assert.equal(siblingMountFail.ok, false);
+    assert.match(siblingMountFail.error, /SCOPE_VIOLATION.*sneaky\.js/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    rmSync(path.join(subWt, "vendor", "sneaky.js"), { force: true });
+
+    writeFileSync(path.join(subWt, "src", "sub", "unowned.txt"), "not matching *.js\n", "utf8");
+    const siblingDirFail = await integrateMission(store, m.id);
+    assert.equal(siblingDirFail.ok, false);
+    assert.match(siblingDirFail.error, /SCOPE_VIOLATION.*unowned\.txt/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    rmSync(path.join(subWt, "src", "sub", "unowned.txt"), { force: true });
+
+    // Negative Control 3: Overlapping untracked file inside a NEW untracked dir in repoRoot -> DIRTY_REPO_OVERLAP
+    mkdirSync(path.join(repo, "src", "sub"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "sub", "new.js"), "export const localUntracked = true;\n", "utf8");
+    const overlapFail = await integrateMission(store, m.id, { promoteToRepoRoot: true });
+    assert.equal(overlapFail.ok, false);
+    assert.match(overlapFail.error, /DIRTY_REPO_OVERLAP.*src\/sub\/new\.js/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    assert.equal(readFileSync(path.join(repo, "src", "sub", "new.js"), "utf8"), "export const localUntracked = true;\n");
+
+    cleanupWorktrees(store, m.id);
+  });
+});
+
+describe("v0.3.1 Wave 2: unified fail-closed private holdouts, holdoutEnv & holdoutCwd (P1_50e0afec)", () => {
+  it("normalizes array & plain-object holdoutMetrics/holdoutMetricsSpec and fails closed on non-numeric thresholds, missing keys, unknown ops & bad types", () => {
+    // 1. Plain-object holdoutMetricsSpec on holdout-only spec (no public spec.metrics)
+    const holdoutOnlySpec = {
+      holdoutCmd: "node private-check.mjs",
+      holdoutMetricsSpec: { parity: 95, latencyMs: { op: "<=", target: 120 } },
+    };
+    const passRes = evaluateRatchet(holdoutOnlySpec, {
+      exitCode: 0,
+      holdoutExitCode: 0,
+      holdoutMetrics: { parity: 97, latencyMs: 110 },
+    });
+    assert.equal(passRes.ok, true);
+    assert.equal(passRes.holdoutConfigured, true);
+    assert.equal(passRes.holdoutPassed, true);
+    assert.equal(passRes.spec.holdoutMetricsSpec, undefined);
+    assert.equal(passRes.spec.holdoutCmd, undefined);
+    assert.equal(passRes.spec.holdoutConfigured, true);
+    assert.equal(validateRatchetResult(passRes).ok, true);
+
+    // Regressed holdout-only metric fails closed
+    const regressRes = evaluateRatchet(holdoutOnlySpec, {
+      exitCode: 0,
+      holdoutExitCode: 0,
+      holdoutMetrics: { parity: 88, latencyMs: 110 },
+    });
+    assert.equal(regressRes.ok, false);
+    assert.equal(regressRes.holdoutPassed, false);
+    assert.match(regressRes.violation, /METRIC_REGRESSION.*parity/);
+
+    // Missing holdout metric key fails closed
+    const missingKeyRes = evaluateRatchet(holdoutOnlySpec, {
+      exitCode: 0,
+      holdoutExitCode: 0,
+      holdoutMetrics: { parity: 99 },
+    });
+    assert.equal(missingKeyRes.ok, false);
+    assert.equal(missingKeyRes.holdoutPassed, false);
+    assert.match(missingKeyRes.violation, /METRICS_MISSING_KEY.*latencyMs/);
+
+    // 2. Non-numeric thresholds ("99", null, NaN), unknown operators, and unsupported field types fail closed in BOTH evaluateHoldoutChecks and evaluateRatchet
+    const invalidSpecs = [
+      { holdoutCmd: "node h.mjs", holdoutMetricsSpec: { parity: "99" } },
+      { holdoutCmd: "node h.mjs", holdoutMetricsSpec: { parity: null } },
+      { holdoutCmd: "node h.mjs", holdoutMetrics: { parity: Number.NaN } },
+      { holdoutCmd: "node h.mjs", holdoutMetricsSpec: [{ name: "parity", op: ">", target: 95 }] },
+      { holdoutCmd: "node h.mjs", holdoutMetricsSpec: "not-an-object" },
+      { holdoutCmd: "node h.mjs", holdoutMetrics: 42 },
+      { holdoutCmd: "node h.mjs", holdoutMetricsSpec: {} },
+    ];
+    for (const badSpec of invalidSpecs) {
+      const violations = [];
+      const checkPassed = evaluateHoldoutChecks(badSpec, 0, { parity: 100 }, violations);
+      assert.equal(checkPassed, false, `evaluateHoldoutChecks must fail closed for ${JSON.stringify(badSpec)}`);
+      assert.ok(violations.length > 0);
+
+      const evalRes = evaluateRatchet(badSpec, {
+        exitCode: 0,
+        holdoutExitCode: 0,
+        holdoutMetrics: { parity: 100 },
+      });
+      assert.equal(evalRes.ok, false, `evaluateRatchet must fail closed for ${JSON.stringify(badSpec)}`);
+      assert.equal(evalRes.holdoutPassed, false);
+      assert.equal(evalRes.spec.holdoutMetricsSpec, undefined);
+    }
+  });
+
+  it("blocks regressed holdout-only promotion leaving repoRoot untouched, applies holdoutEnv/holdoutCwd, and rejects invalid holdoutCwd/holdoutEnv", async () => {
+    const repo = initMonolithRepo();
+    const initialHead = runGit(repo, "rev-parse", "HEAD").stdout.trim();
+    const initialCalc = readFileSync(path.join(repo, "src", "core", "calc.mjs"), "utf8");
+    const dataDir = makeTempDir("w2-ho-data");
+    const wtBase = makeTempDir("w2-ho-wt");
+    const lockDir = makeTempDir("w2-ho-locks");
+    const privDir = makeTempDir("w2-ho-priv");
+    const scratchBase = makeTempDir("w2-ho-scratch");
+    setTempEnv("OVERDRIVE_WT_ROOT", wtBase);
+    setTempEnv("OVERDRIVE_LOCK_DIR", lockDir);
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+    setTempEnv("OVERDRIVE_SCRATCH_DIR_BASE", scratchBase);
+    setTempEnv("OVERDRIVE_DISABLE_AIPC", "1");
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Holdout Only Gate", goal: "Fail closed on holdout-only regression", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        { id: "core", title: "Core", ownedGlobs: ["src/core/**"], offload: "local", verifyCmd: "node -e \"console.log('OK')\"" },
+      ],
+      gates: [
+        { id: "g1", title: "Gate 1", offload: "local", required: true, cmd: "node -e \"console.log('GATE_OK')\"" },
+      ],
+    });
+    store.freezeContracts(m.id);
+    const { mission: swarming } = provisionWorktrees(store, m.id);
+    const coreWt = swarming.lanes[0].worktreePath;
+    writeFileSync(path.join(coreWt, "src", "core", "calc.mjs"), "export const score = () => 101;\n", "utf8");
+    runGit(coreWt, "add", "src/core/calc.mjs");
+    runGit(coreWt, "commit", "-m", "core candidate");
+    assert.equal(auditAndVerifyLane(store, m.id, "core").result.ok, true);
+
+    // 1. Regressed holdout-only mission (no top-level metrics!) MUST fail closed & leave repoRoot unchanged
+    savePrivateHoldout(m.id, "lane:core", {
+      holdoutCmd: "node -e \"console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({ secret_parity: 82 }))\"",
+      holdoutMetricsSpec: { secret_parity: 95 },
+    });
+    const regressedInt = await integrateMission(store, m.id, { promoteToRepoRoot: true });
+    assert.equal(regressedInt.ok, false);
+    assert.equal(regressedInt.fastForwarded, false);
+    assert.equal(regressedInt.ratchetResult?.holdoutPassed, false);
+    assert.match(regressedInt.error, /METRIC_REGRESSION.*secret_parity/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    assert.equal(readFileSync(path.join(repo, "src", "core", "calc.mjs"), "utf8"), initialCalc);
+
+    // 2. Regressed holdout-only gate also fails closed & leaves repoRoot unchanged
+    savePrivateHoldout(m.id, "lane:core", {
+      holdoutCmd: "node -e \"console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({ secret_parity: 98 }))\"",
+      holdoutMetricsSpec: { secret_parity: 95 },
+    });
+    savePrivateHoldout(m.id, "gate:g1", {
+      holdoutCmd: "node -e \"console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({ gate_score: 50 }))\"",
+      holdoutMetricsSpec: { gate_score: 90 },
+    });
+    const gateRegressed = await integrateMission(store, m.id, { promoteToRepoRoot: true });
+    assert.equal(gateRegressed.ok, false);
+    assert.equal(gateRegressed.fastForwarded, false);
+    assert.match(gateRegressed.error, /METRIC_REGRESSION.*gate_score/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 3. Invalid holdoutCwd fails closed & leaves repoRoot unchanged
+    savePrivateHoldout(m.id, "gate:g1", {
+      holdoutCmd: "node -e \"console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({ gate_score: 95 }))\"",
+      holdoutMetricsSpec: { gate_score: 90 },
+      holdoutCwd: "does/not/exist/subdir",
+    });
+    const badCwdInt = await integrateMission(store, m.id, { promoteToRepoRoot: true });
+    assert.equal(badCwdInt.ok, false);
+    assert.equal(badCwdInt.fastForwarded, false);
+    assert.match(badCwdInt.error, /HOLDOUT_CWD_MISSING/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 4. Invalid holdoutEnv (not a plain object) fails closed & leaves repoRoot unchanged
+    savePrivateHoldout(m.id, "gate:g1", {
+      holdoutCmd: "node -e \"console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({ gate_score: 95 }))\"",
+      holdoutMetricsSpec: { gate_score: 90 },
+      holdoutEnv: ["BAD=1"],
+    });
+    const badEnvInt = await integrateMission(store, m.id, { promoteToRepoRoot: true });
+    assert.equal(badEnvInt.ok, false);
+    assert.equal(badEnvInt.fastForwarded, false);
+    assert.match(badEnvInt.error, /HOLDOUT_ENV_INVALID/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // 5. Valid holdoutEnv & relative holdoutCwd reach the holdout process and promote cleanly when thresholds pass
+    savePrivateHoldout(m.id, "gate:g1", {
+      holdoutCmd:
+        "node -e \"const path = require('node:path'); if (process.env.PRIVATE_HOLDOUT_FLAG !== 'verified-42') process.exit(2); if (path.basename(process.cwd()) !== 'core') process.exit(3); console.log('OVERDRIVE_METRICS_JSON: ' + JSON.stringify({ gate_score: 96 }))\"",
+      holdoutMetricsSpec: { gate_score: 90 },
+      holdoutEnv: { PRIVATE_HOLDOUT_FLAG: "verified-42" },
+      holdoutCwd: "src/core",
+    });
+    const passInt = await integrateMission(store, m.id, { promoteToRepoRoot: true });
+    assert.equal(passInt.ok, true, passInt.error);
+    assert.equal(passInt.fastForwarded, true);
+    assert.equal(passInt.ratchetResult?.ok, true);
+    assert.equal(passInt.ratchetResult?.holdoutPassed, true);
+    assert.equal(validateRatchetResult(passInt.ratchetResult).ok, true);
+    assert.notEqual(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    assert.match(readFileSync(path.join(repo, "src", "core", "calc.mjs"), "utf8"), /score = \(\) => 101/);
+
+    cleanupWorktrees(store, m.id);
   });
 });
