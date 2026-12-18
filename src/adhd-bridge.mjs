@@ -64,8 +64,11 @@ export function listAdhdSessions({ dataDir = adhdDataDir(), limit = 20 } = {}) {
   }
 }
 
-/** Read the latest tracker synthesis, open feedback questions, and tail of research.md for one session. */
-export function readAdhdSessionDetail(sessionId, { dataDir = adhdDataDir() } = {}) {
+/** Read the latest tracker synthesis, open feedback questions, and head+tail of research.md for one session. */
+export function readAdhdSessionDetail(
+  sessionId,
+  { dataDir = adhdDataDir(), includeFull = false, headChars = 4000, tailChars = 8000 } = {},
+) {
   const db = openAdhdReadOnly(dataDir);
   if (!db) return null;
   try {
@@ -79,13 +82,17 @@ export function readAdhdSessionDetail(sessionId, { dataDir = adhdDataDir() } = {
     try {
       feedback = rev?.feedback ? JSON.parse(rev.feedback) : null;
     } catch {}
-    let markdownExcerpt = "";
-    if (existsSync(docPath)) {
-      const full = readFileSync(docPath, "utf8");
-      markdownExcerpt = full.slice(0, 6000);
-    } else if (rev?.markdown) {
-      markdownExcerpt = rev.markdown;
-    }
+    const docExists = existsSync(docPath);
+    const full = docExists ? readFileSync(docPath, "utf8") : String(rev?.markdown || "");
+    const markdownBytes = Buffer.byteLength(full, "utf8");
+    const safeHead = Math.max(256, Math.trunc(Number(headChars) || 4000));
+    const safeTail = Math.max(256, Math.trunc(Number(tailChars) || 8000));
+    const truncated = full.length > 6000;
+    const markdownHead = full.slice(0, safeHead);
+    const markdownTail = full.length > safeTail ? full.slice(-safeTail) : full;
+    const markdownExcerpt = truncated
+      ? `${full.slice(0, 3000)}\n\n... [omitted ${full.length - 6000} chars; tail synthesis preserved below] ...\n\n${full.slice(-3000)}`
+      : full;
     return {
       id: w.id,
       goal: w.goal,
@@ -93,8 +100,13 @@ export function readAdhdSessionDetail(sessionId, { dataDir = adhdDataDir() } = {
       evidenceCount: evCount,
       latestRevision: rev ? { sequence: rev.sequence, throughSource: rev.through_source, markdown: rev.markdown } : null,
       openQuestions: (feedback?.questions || []).filter((q) => q.status === "open"),
-      documentPath: existsSync(docPath) ? docPath.replaceAll("\\", "/") : null,
+      documentPath: docExists ? docPath.replaceAll("\\", "/") : null,
+      markdownBytes,
+      truncated,
+      markdownHead,
+      markdownTail,
       markdownExcerpt,
+      ...(includeFull ? { fullMarkdown: full } : {}),
     };
   } finally {
     db.close();
@@ -164,14 +176,25 @@ export function buildEscalationPacket(mission, { laneId = null, gateId = null, n
   };
 }
 
-/** Post escalation packet to a running ADHD loopback HTTP server if adhdOrigin is supplied. */
-export async function submitToAdhdLoopback(adhdOrigin, sessionId, packet) {
-  const u = new URL(adhdOrigin);
+/** Validate that an ADHD origin URL targets strict local loopback (127.0.0.1, localhost, or ::1). */
+export function assertLoopbackAdhdOrigin(adhdOrigin) {
+  let u;
+  try {
+    u = new URL(String(adhdOrigin || ""));
+  } catch {
+    throw new Error(`adhdOrigin must be a valid http(s) loopback URL (127.0.0.1, localhost, or ::1); got "${adhdOrigin}".`);
+  }
   const host = String(u.hostname || "").toLowerCase();
   const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
   if ((u.protocol !== "http:" && u.protocol !== "https:") || !isLoopback) {
     throw new Error(`adhdOrigin must be an http(s) loopback URL (127.0.0.1, localhost, or ::1); got "${adhdOrigin}".`);
   }
+  return u;
+}
+
+/** Post escalation packet to a running ADHD loopback HTTP server if adhdOrigin is supplied. */
+export async function submitToAdhdLoopback(adhdOrigin, sessionId, packet) {
+  const u = assertLoopbackAdhdOrigin(adhdOrigin);
   const headers = { Host: u.host, Origin: u.origin, "Content-Type": "application/json" };
   const stRes = await fetch(`${u.origin}/api/tools`, {
     method: "POST",

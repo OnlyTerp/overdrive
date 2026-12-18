@@ -17,6 +17,8 @@ import {
 import { OverdriveStore } from "./store.mjs";
 import { provisionWorktrees, auditAndVerifyLane, runMissionGate, cleanupWorktrees } from "./worktree.mjs";
 import { listAdhdSessions, readAdhdSessionDetail, buildEscalationPacket, submitToAdhdLoopback, planPodTournament } from "./adhd-bridge.mjs";
+import { getPodTournamentStatus, runPodTournament } from "./pod-tournament.mjs";
+import { extractTopologyFromAdhdSession } from "./topology-extractor.mjs";
 import { mergeTeamBriefIntoPool, readAccountPool, readTeamBrief, selectAssistantForRole } from "./assistants.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,14 +34,14 @@ async function tryImportOptional(relPath) {
 
 const PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS = `Overdrive v0.3.1 fuses Pod-Tournament ADHD deep thinking, mechanical contract freezes, zero-collision parallel swarm execution (globs + monolith ownedRegions), cloud/VM dispatch, and ratcheted cross-family verification into one closed loop (17 tools).
+const INSTRUCTIONS = `Overdrive v0.3.1 fuses Pod-Tournament ADHD deep thinking, mechanical contract freezes, zero-collision parallel swarm execution (globs + monolith ownedRegions), cloud/VM dispatch, and ratcheted cross-family verification into one closed loop (20 tools).
 Workflow:
 1. overdrive_status (includeAdhdSessions/includeRsi) & overdrive_assistants to inspect fleet health, stale-account warnings, and assistant brief windows.
-2. overdrive_pod_plan when designing 1-40 thinker Pod-Tournament + 4-judge Apex topology; then overdrive_create + overdrive_plan with sharedContracts, disjoint ownedGlobs/ownedRegions, ratchets, and gates.
+2. overdrive_pod_plan / overdrive_pod_run / overdrive_pod_status / overdrive_pod_extract to plan, execute, and fail-closed extract 1-40 thinker Pod-Tournament + 4-judge Apex topologies; then overdrive_create + overdrive_plan with sharedContracts, disjoint ownedGlobs/ownedRegions, ratchets, and gates.
 3. overdrive_freeze to lock HEAD SHA-256 contract hashes, provision isolated worktrees, and emit worker briefs.
 4. Dispatch lanes in parallel: use overdrive_cloud_spawn (supports dryRun: true and provider: "devin-vm" | "claude-cloud" | ...) and bring results back via overdrive_ingest_patch (SHA-256 verified, optional runVerify: true).
 5. Verify finished lanes with overdrive_verify, run overdrive_gate or atomic trial-merge overdrive_integrate (laneIds, gateId, cleanupWorktrees), and use overdrive_escalate on genuine architecture failures.
-6. Self-improve strictly locally with overdrive_rsi_scan -> overdrive_rsi_cycle -> overdrive_rsi_audit (executed cross-family model receipt required) -> overdrive_rsi_promote / overdrive_rsi_rollback.`;
+6. Self-improve strictly locally with overdrive_rsi_scan -> overdrive_rsi_cycle -> overdrive_rsi_audit (challenge-bound, commit-bound cross-family model receipt required) -> overdrive_rsi_promote / overdrive_rsi_rollback.`;
 
 const str = { type: "string" };
 const bool = { type: "boolean" };
@@ -315,6 +317,55 @@ export const TOOLS = [
     annotations: { readOnlyHint: true },
   },
   {
+    name: "overdrive_pod_run",
+    description: "Execute (or crash-resume) an automated 1-pass or 2-pass ADHD Pod-Tournament over strict 127.0.0.1 loopback HTTP, compact Pass 1 outputs under 500,000 bytes, and fail-closed extract a validated Overdrive topology.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tournamentId: str,
+        adhdOrigin: { ...str, description: "Loopback ADHD HTTP origin, e.g. http://127.0.0.1:65213." },
+        goal: str,
+        contextSummary: str,
+        totalThinkers: { type: "number" },
+        podSize: { type: "number" },
+        activeHarness: str,
+        pollIntervalMs: { type: "number" },
+        timeoutMs: { type: "number" },
+        maxSeedBytes: { type: "number" },
+        adhdDataDir: str,
+      },
+      required: ["adhdOrigin"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "overdrive_pod_status",
+    description: "Read persisted SQLite status, Pass 1/Pass 2 session IDs, divergence summary, and extracted topology for a pod tournament run.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tournamentId: str,
+      },
+      required: ["tournamentId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "overdrive_pod_extract",
+    description: "Deterministically extract and fail-closed validate an Overdrive topology from a completed ADHD session's full research.md and latest tracker revision.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: str,
+        dataDir: str,
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: "overdrive_assistants",
     description: "Read live assistant brief & quota windows (team_cli.py brief merged with ACCOUNT_ROUTER pool freshness) and select the best eligible assistant for a role.",
     inputSchema: {
@@ -349,12 +400,13 @@ export const TOOLS = [
   },
   {
     name: "overdrive_rsi_cycle",
-    description: "Run a ratcheted verification cycle on an RSI candidate (stays evaluated_pending_audit unless runCrossFamilyAudit: true executes a real cross-family model audit).",
+    description: "Run a ratcheted verification cycle on an RSI candidate (stays evaluated_pending_audit with a single-use HMAC audit challenge unless runCrossFamilyAudit: true executes a diff-backed cross-family model audit).",
     inputSchema: {
       type: "object",
       properties: {
         candidateId: str,
         worktreeRoot: str,
+        sourceBranch: str,
         touchesFiles: { type: "array", items: str },
         proposerFamily: str,
         auditorFamily: str,
@@ -368,7 +420,7 @@ export const TOOLS = [
   },
   {
     name: "overdrive_rsi_audit",
-    description: "Submit an executed cross-family model audit receipt for an evaluated RSI candidate before promotion.",
+    description: "Submit a challenge-bound, commit-bound cross-family model audit receipt for a candidate in evaluated_pending_audit state before promotion.",
     inputSchema: {
       type: "object",
       properties: {
@@ -379,23 +431,26 @@ export const TOOLS = [
         notes: str,
         receiptRef: str,
         modelExecuted: bool,
+        challengeToken: str,
+        commitSha: str,
+        diffSha256: str,
+        rawOutputDigest: str,
         auditKind: str,
         missionId: str,
       },
-      required: ["candidateId", "auditorFamily", "auditorModel", "verdict"],
+      required: ["candidateId", "auditorFamily", "auditorModel", "verdict", "modelExecuted", "challengeToken", "commitSha", "diffSha256", "rawOutputDigest"],
       additionalProperties: false,
     },
   },
   {
     name: "overdrive_rsi_promote",
-    description: "Promote an audited non-regressing RSI candidate (requires executed cross-family model audit; set applyGitMerge: true to run isolated trial benchmark + git merge --ff-only).",
+    description: "Promote an audited non-regressing RSI candidate (requires executed commit-bound cross-family audit; pins git HEAD automatically as immutable prePromoteCommit; set applyGitMerge: true for isolated diff-gated trial benchmark + fast-forward merge).",
     inputSchema: {
       type: "object",
       properties: {
         candidateId: str,
         humanApproved: bool,
         repoRoot: str,
-        prePromoteCommit: str,
         applyGitMerge: bool,
         sourceBranch: str,
         missionId: str,
@@ -594,6 +649,27 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           ...(args.activeHarness !== undefined ? { activeHarness: args.activeHarness } : {}),
           fleet: fleetOverride || detectFleet(),
         });
+      case "overdrive_pod_run":
+        return runPodTournament(store, {
+          ...(args.tournamentId ? { tournamentId: args.tournamentId } : {}),
+          adhdOrigin: args.adhdOrigin,
+          ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          ...(args.contextSummary !== undefined ? { contextSummary: args.contextSummary } : {}),
+          ...(Number.isFinite(args.totalThinkers) ? { totalThinkers: Math.trunc(args.totalThinkers) } : {}),
+          ...(Number.isFinite(args.podSize) ? { podSize: Math.trunc(args.podSize) } : {}),
+          ...(args.activeHarness !== undefined ? { activeHarness: args.activeHarness } : {}),
+          ...(Number.isFinite(args.pollIntervalMs) ? { pollIntervalMs: args.pollIntervalMs } : {}),
+          ...(Number.isFinite(args.timeoutMs) ? { timeoutMs: args.timeoutMs } : {}),
+          ...(Number.isFinite(args.maxSeedBytes) ? { maxSeedBytes: args.maxSeedBytes } : {}),
+          ...(args.adhdDataDir ? { adhdDataDirOverride: args.adhdDataDir } : {}),
+          fleet: fleetOverride || detectFleet(),
+        });
+      case "overdrive_pod_status":
+        return getPodTournamentStatus(store, args.tournamentId);
+      case "overdrive_pod_extract":
+        return extractTopologyFromAdhdSession(args.sessionId, {
+          ...(args.dataDir ? { dataDir: args.dataDir } : {}),
+        });
       case "overdrive_assistants": {
         const poolOpts = {
           ...(Number.isFinite(args.maxAgeSeconds) ? { maxAgeSeconds: args.maxAgeSeconds } : {}),
@@ -624,6 +700,7 @@ export function createToolHandler(store, { fleetOverride } = {}) {
       case "overdrive_rsi_cycle":
         return runRsiVerificationCycle(store, args.candidateId, {
           worktreeRoot: args.worktreeRoot || REPO_ROOT,
+          sourceBranch: args.sourceBranch || null,
           touchesFiles: Array.isArray(args.touchesFiles) ? args.touchesFiles : [],
           proposerFamily: args.proposerFamily || null,
           auditorFamily: args.auditorFamily || null,
@@ -638,19 +715,28 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           verdict: args.verdict,
           notes: args.notes || "",
           receiptRef: args.receiptRef || null,
-          modelExecuted: parseStrictBool(args.modelExecuted, true),
+          modelExecuted: args.modelExecuted === true,
+          challengeToken: args.challengeToken || null,
+          commitSha: args.commitSha || null,
+          diffSha256: args.diffSha256 || null,
+          rawOutputDigest: args.rawOutputDigest || null,
           ...(args.auditKind ? { auditKind: args.auditKind } : {}),
           missionId: args.missionId || null,
         });
-      case "overdrive_rsi_promote":
+      case "overdrive_rsi_promote": {
+        if (args.prePromoteCommit !== undefined && args.prePromoteCommit !== null && String(args.prePromoteCommit).trim() !== "") {
+          const err = new Error("Caller-supplied prePromoteCommit is forbidden; promotion always pins git HEAD from repoRoot.");
+          err.status = 400;
+          throw err;
+        }
         return promoteRsiCandidate(store, args.candidateId, {
           humanApproved: parseStrictBool(args.humanApproved, false),
           repoRoot: args.repoRoot || REPO_ROOT,
-          prePromoteCommit: args.prePromoteCommit || null,
           applyGitMerge: parseStrictBool(args.applyGitMerge, false),
           sourceBranch: args.sourceBranch || null,
           missionId: args.missionId || null,
         });
+      }
       case "overdrive_rsi_rollback":
         return rollbackRsiCandidate(store, args.candidateId, {
           repoRoot: args.repoRoot || null,

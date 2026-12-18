@@ -15,10 +15,18 @@ export const OFFLOAD_MODES = Object.freeze([
 ]);
 const OFFLOAD_MODE_SET = new Set(OFFLOAD_MODES);
 
+function isWildcardOnlySegment(seg) {
+  return (seg.includes("*") || seg.includes("?")) && /^[*?.]+$/.test(seg);
+}
+
+function isLiteralPattern(norm) {
+  return !norm.includes("*") && !norm.includes("?");
+}
+
 /**
  * Normalize a repo-relative file path or glob pattern.
- * Strips leading "./", converts "\" -> "/", collapses repeated "/",
- * and rejects absolute paths or parent-directory traversal.
+ * Strips leading "./", converts "\" -> "/", collapses repeated "/" and consecutive "**",
+ * and rejects absolute paths, parent-directory traversal, or repository-wide catch-all globs.
  */
 export function normalizeRelPattern(raw) {
   if (typeof raw !== "string") {
@@ -37,7 +45,13 @@ export function normalizeRelPattern(raw) {
   if (parts.some((seg) => seg === ".." || seg === ".")) {
     throw new Error(`Pattern cannot contain traversal segments ("." or ".."), got "${raw}".`);
   }
-  if (p === "*" || p === "**" || p === "**/*") {
+  const collapsed = [];
+  for (const seg of parts) {
+    if (seg === "**" && collapsed[collapsed.length - 1] === "**") continue;
+    collapsed.push(seg);
+  }
+  p = collapsed.join("/");
+  if (p === "*" || p === "**" || p === "**/*" || collapsed.every(isWildcardOnlySegment)) {
     throw new Error(`Catch-all pattern "${raw}" is forbidden because it claims the entire repository.`);
   }
   return p;
@@ -102,15 +116,18 @@ function splitSegments(norm) {
 
 /**
  * Determine if two normalized repo-relative globs/paths can match at least one common path
- * (including directory/file containment, ** recursion, and wildcard segment overlap).
+ * (including bare directory containment matching fileMatchesGlob, ** recursion, and wildcard segment overlap).
  */
 export function globOverlaps(rawA, rawB) {
   const a = normalizeRelPattern(rawA);
   const b = normalizeRelPattern(rawB);
   if (a === b) return true;
 
-  // Handle "dir" vs "dir/sub..." prefix (no one should own a file AND its parent path).
-  if (b.startsWith(a + "/") || a.startsWith(b + "/")) return true;
+  const literalA = isLiteralPattern(a);
+  const literalB = isLiteralPattern(b);
+
+  // Fast path: literal directory/file containment (no one should own a file AND its parent path).
+  if ((literalA && b.startsWith(a + "/")) || (literalB && a.startsWith(b + "/"))) return true;
 
   const segsA = splitSegments(a);
   const segsB = splitSegments(b);
@@ -122,6 +139,12 @@ export function globOverlaps(rawA, rawB) {
     let res = false;
 
     if (i === segsA.length && j === segsB.length) {
+      res = true;
+    } else if (i === segsA.length && literalA && j < segsB.length) {
+      // Bare literal pattern `a` matches both `a` and any descendant under `a/` (same as fileMatchesGlob).
+      res = true;
+    } else if (j === segsB.length && literalB && i < segsA.length) {
+      // Bare literal pattern `b` matches both `b` and any descendant under `b/` (same as fileMatchesGlob).
       res = true;
     } else if (i < segsA.length && segsA[i] === "**") {
       // "**" matches 0 or more path segments.
@@ -146,7 +169,7 @@ export function fileMatchesGlob(relFile, rawPattern) {
   const f = normalizeRelPattern(relFile);
   const p = normalizeRelPattern(rawPattern);
   if (f === p) return true;
-  if (f.startsWith(p + "/")) return true;
+  if (isLiteralPattern(p) && f.startsWith(p + "/")) return true;
 
   const fSegs = splitSegments(f);
   const pSegs = splitSegments(p);
@@ -374,10 +397,12 @@ export function validateTopology({ sharedContracts = [], lanes = [], gates = [] 
   }
 
   // Check frozen contracts vs lane ownedGlobs & ownedRegions.
+  // Shared contracts are concrete file paths; a lane overlaps a contract when it matches the file
+  // or attempts to claim a descendant path underneath the contract file.
   for (const c of normContracts) {
     for (const lane of normLanes) {
       for (const g of lane.ownedGlobs) {
-        if (globOverlaps(c.path, g)) {
+        if (fileMatchesGlob(c.path, g) || g.startsWith(c.path + "/")) {
           collisions.push({
             kind: "contract_lane_overlap",
             contract: c.path,

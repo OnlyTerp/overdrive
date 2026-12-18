@@ -6,7 +6,7 @@ import { afterEach, describe, it } from "node:test";
 import { buildEscalationPacket, listAdhdSessions, readAdhdSessionDetail } from "../src/adhd-bridge.mjs";
 import { install } from "../src/install.mjs";
 import { TOOLS, createToolHandler, handleJsonRpc } from "../src/mcp.mjs";
-import { fileMatchesAnyGlob, globOverlaps, validateTopology } from "../src/partition.mjs";
+import { fileMatchesAnyGlob, fileMatchesGlob, globOverlaps, normalizeRelPattern, validateTopology } from "../src/partition.mjs";
 import { assertModelPolicy, resolveMissionRouting } from "../src/routing.mjs";
 import { startStudioServer } from "../src/server.mjs";
 import { OverdriveStore } from "../src/store.mjs";
@@ -85,6 +85,94 @@ describe("partition & collision engine", () => {
     });
     assert.equal(good.ok, true);
     assert.equal(good.collisions.length, 0);
+  });
+
+  it("unifies bare directory containment with wildcards, rejects canonical catch-alls, and satisfies fileMatchesGlob soundness", () => {
+    // Colliding bare-directory vs wildcard pairs (previously missed)
+    assert.equal(globOverlaps("packages/core", "packages/*/src/**"), true);
+    assert.equal(globOverlaps("packages/*/src/**", "packages/core"), true);
+    assert.equal(globOverlaps("src/auth", "**/*.test.mjs"), true);
+    assert.equal(globOverlaps("**/*.test.mjs", "src/auth"), true);
+    assert.equal(globOverlaps("src", "src/*/foo.js"), true);
+    assert.equal(globOverlaps("a/b", "**/b/c.js"), true);
+    assert.equal(globOverlaps("**/b/c.js", "a/b"), true);
+
+    // Disjoint sibling and non-overlapping pairs preserved
+    assert.equal(globOverlaps("src/auth", "src/auth.js"), false);
+    assert.equal(globOverlaps("src/core/**", "src/ui/**"), false);
+    assert.equal(globOverlaps("packages/core", "packages/other/**"), false);
+    assert.equal(globOverlaps("src/contracts.mjs", "src/core/**"), false);
+
+    // Negative control: Stage 2 validateTopology fails closed on colliding bare-dir vs wildcard lanes
+    const collidingMono = validateTopology({
+      lanes: [
+        { id: "pkg-core", ownedGlobs: ["packages/core"], verifyCmd: "node -v" },
+        { id: "pkg-src", ownedGlobs: ["packages/*/src/**"], verifyCmd: "node -v" },
+      ],
+    });
+    assert.equal(collidingMono.ok, false);
+    assert.ok(collidingMono.collisions.some((c) => c.kind === "lane_lane_overlap"));
+
+    const collidingTests = validateTopology({
+      lanes: [
+        { id: "auth", ownedGlobs: ["src/auth"], verifyCmd: "node -v" },
+        { id: "tests", ownedGlobs: ["**/*.test.mjs"], verifyCmd: "node -v" },
+      ],
+    });
+    assert.equal(collidingTests.ok, false);
+    assert.ok(collidingTests.collisions.some((c) => c.kind === "lane_lane_overlap"));
+
+    // Negative control: canonical catch-all globs throw /Catch-all/
+    for (const badGlob of ["*", "**", "**/*", "**/**", "**/*/*", "**/*.*", "*/**", "*/*", "*.*", "./**/**"]) {
+      assert.throws(() => normalizeRelPattern(badGlob), /Catch-all/, `expected Catch-all rejection for "${badGlob}"`);
+    }
+
+    // Consecutive ** collapses cleanly while preserving valid scoped/ignore globs
+    assert.equal(normalizeRelPattern("src/**/**/core/**"), "src/**/core/**");
+    for (const goodGlob of ["*.log", "**/*.log", "**/*.test.mjs", "src/*.mjs", "packages/core"]) {
+      assert.equal(typeof normalizeRelPattern(goodGlob), "string");
+    }
+
+    // Property-style consistency check: whenever witness w matches both a and b, globOverlaps(a, b) MUST be true
+    const patterns = [
+      "packages/core",
+      "packages/other/**",
+      "packages/*/src/**",
+      "src/auth",
+      "src/auth.js",
+      "src/core/**",
+      "src/ui/**",
+      "src/*/foo.js",
+      "a/b",
+      "**/b/c.js",
+      "**/*.test.mjs",
+      "*.log",
+      "**/*.log",
+    ];
+    const witnesses = [
+      "packages/core/src/index.js",
+      "packages/other/src/index.js",
+      "src/auth/login.test.mjs",
+      "src/auth.js",
+      "src/core/foo.js",
+      "src/ui/app.test.mjs",
+      "a/b/c.js",
+      "x/a/b/c.js",
+      "debug.log",
+      "src/auth/debug.log",
+    ];
+    for (const a of patterns) {
+      for (const b of patterns) {
+        const hasWitness = witnesses.some((w) => fileMatchesGlob(w, a) && fileMatchesGlob(w, b));
+        if (hasWitness) {
+          assert.equal(
+            globOverlaps(a, b),
+            true,
+            `Soundness violation: shared witness matched both "${a}" and "${b}", but globOverlaps returned false`,
+          );
+        }
+      }
+    }
   });
 });
 
@@ -313,10 +401,13 @@ describe("ADHD bridge, HTTP studio security & stdio MCP", () => {
     assert.equal(out.code, 0, out.stderr);
     const replies = out.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
     assert.equal(replies.length, 3);
-    assert.equal(replies[1].result.tools.length, 17);
+    assert.equal(replies[1].result.tools.length, 20);
     assert.equal(replies[1].result.tools.length, TOOLS.length);
     const toolNames = new Set(replies[1].result.tools.map((t) => t.name));
     assert.ok(toolNames.has("overdrive_pod_plan"));
+    assert.ok(toolNames.has("overdrive_pod_run"));
+    assert.ok(toolNames.has("overdrive_pod_status"));
+    assert.ok(toolNames.has("overdrive_pod_extract"));
     assert.ok(toolNames.has("overdrive_assistants"));
     assert.ok(toolNames.has("overdrive_rsi_audit"));
     assert.ok(replies[2].result.structuredContent.version);
