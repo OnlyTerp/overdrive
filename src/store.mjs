@@ -767,12 +767,20 @@ export class OverdriveStore extends EventEmitter {
     } else if (preservePrivateHoldouts === true) {
       // Studio plan edits do not expose private holdout definitions to the browser:
       // preserve mission-level and surviving lane/gate holdouts while pruning removed IDs.
+      // Fail closed on read/parse errors instead of silently erasing unreadable holdouts.
       let priorHoldouts = null;
       try {
         priorHoldouts = loadPrivateHoldout(m.id, null, privateDir);
       } catch (err) {
         if (err?.code === "PRIVATE_DIR_IN_GIT_REPO") throw err;
-        priorHoldouts = null;
+        return {
+          ok: false,
+          errors: [
+            `UNREADABLE_PRIVATE_HOLDOUTS: failed to read existing private holdouts for mission "${m.id}": ${err?.message || err}`,
+          ],
+          collisions: [],
+          mission: m,
+        };
       }
       if (priorHoldouts && typeof priorHoldouts === "object" && !Array.isArray(priorHoldouts)) {
         for (const [hKey, hSpec] of Object.entries(priorHoldouts)) {

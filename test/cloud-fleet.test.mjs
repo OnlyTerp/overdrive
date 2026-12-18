@@ -2008,5 +2008,19 @@ describe("Wave 3 P1 Hardening: routing quota cap, per-account isolation, brief s
     assert.equal(recovered.ok, true);
     assert.equal(recovered.record.retryCount, 1);
     assert.deepEqual(readdirSync(staleDir).filter((f) => f.endsWith(".lock")), []);
+
+    // 8. Non-traversal directory prefixed with ".." (e.g. "..drafts/note.txt") is NOT falsely flagged as SYMLINK_FORBIDDEN!
+    const draftsLane = store.createMission({ title: "DotDot Dir Test", goal: "Allow ..drafts dir", repoRoot: repo });
+    store.planMission(draftsLane.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "drafts", ownedGlobs: ["src/core/**", "..drafts/**"], offload: "local", verifyCmd: "node -v" }],
+    });
+    store.freezeContracts(draftsLane.id);
+    const { mission: draftsFrozen } = provisionWorktrees(store, draftsLane.id);
+    const draftsWt = draftsFrozen.lanes[0].worktreePath;
+    mkdirSync(path.join(draftsWt, "..drafts"), { recursive: true });
+    writeFileSync(path.join(draftsWt, "..drafts", "note.txt"), "ordinary dir\n", "utf8");
+    const draftsBranchOut = ingestCloudArtifact(store, draftsLane.id, "drafts", { branchRef: "cloud/w4-clean-branch" });
+    assert.equal(draftsBranchOut.ok, true);
   });
 });

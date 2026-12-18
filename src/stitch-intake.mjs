@@ -1313,18 +1313,61 @@ export async function runStitchIntake({
   };
   const deterministicSeedHash = createHash("sha256").update(canonicalStringify(deterministicSeed), "utf8").digest("hex");
   const intakeId = `stitch-intake-${deterministicSeedHash.slice(0, 12)}`;
+  const legacySeed = {
+    pulseCycle: pulseObj.cycle ?? null,
+    pulseTimestamp: pulseObj.timestamp ?? null,
+    pulseEntryHash: pulseObj.entry_hash ?? null,
+    workspaces: activeWorkspaces.map((w) => ({ slug: w.slug, autonomy: w.autonomy })),
+    rankedIds: preparedCandidates.map((c) => ({ id: c.candidateId, ws: c.workspaceSlug, laneId: c.laneId, globs: c.ownedGlobs })),
+  };
+  const legacyIntakeId = `stitch-intake-${createHash("sha256").update(canonicalStringify(legacySeed), "utf8").digest("hex").slice(0, 12)}`;
 
   let priorResume = null;
+  let migratedLegacyCompleted = null;
   const candidateResumePath = resumePath || (outPath && existsSync(outPath) ? outPath : null);
   if (candidateResumePath && existsSync(candidateResumePath)) {
     try {
       const prev = JSON.parse(readFileSync(candidateResumePath, "utf8"));
       if (prev?.resumeState?.intakeId === intakeId) {
         priorResume = prev.resumeState;
+      } else if (
+        prev?.resumeState?.intakeId === legacyIntakeId &&
+        (prev?.resumeState?.checkpointVersion ?? 1) === 1
+      ) {
+        // Migrate legacy v1 checkpoint progress ONLY for completed lanes whose saved repository
+        // matches the current candidate's normalized repository (preventing retargeted repo skips).
+        const savedRepoByLaneId = new Map();
+        for (const w of Array.isArray(prev?.waves) ? prev.waves : []) {
+          for (const l of Array.isArray(w?.lanes) ? w.lanes : []) {
+            if (l?.id && l?.repo) savedRepoByLaneId.set(l.id, String(l.repo).trim().toLowerCase());
+          }
+        }
+        for (const rc of Array.isArray(prev?.rankedCandidates) ? prev.rankedCandidates : []) {
+          if (rc?.laneId && rc?.repo && !savedRepoByLaneId.has(rc.laneId)) {
+            savedRepoByLaneId.set(rc.laneId, String(rc.repo).trim().toLowerCase());
+          }
+        }
+        const currentRepoByLaneId = new Map(
+          preparedCandidates.map((c) => [c.laneId, String(c.repo || "").trim().toLowerCase()]),
+        );
+        const prevCompleted = Array.isArray(prev.resumeState.completedLaneIds) ? prev.resumeState.completedLaneIds : [];
+        const verifiedCompleted = prevCompleted.filter((lid) => {
+          const savedRepo = savedRepoByLaneId.get(lid);
+          const curRepo = currentRepoByLaneId.get(lid);
+          return Boolean(savedRepo && curRepo && savedRepo === curRepo);
+        });
+        if (verifiedCompleted.length === prevCompleted.length) {
+          priorResume = prev.resumeState;
+          migratedLegacyCompleted = verifiedCompleted;
+        }
       }
     } catch {}
   }
-  const completedLaneIds = Array.isArray(priorResume?.completedLaneIds) ? [...priorResume.completedLaneIds] : [];
+  const completedLaneIds = Array.isArray(migratedLegacyCompleted)
+    ? migratedLegacyCompleted
+    : Array.isArray(priorResume?.completedLaneIds)
+      ? [...priorResume.completedLaneIds]
+      : [];
   const completedSet = new Set(completedLaneIds);
   const firstPendingWave = routedWaves.find((w) => w.lanes.some((l) => !completedSet.has(l.id)))?.wave ?? routedWaves.length;
 
@@ -1619,7 +1662,7 @@ export async function runStitchIntake({
     resumeState: {
       resumable: true,
       intakeId,
-      checkpointVersion: 1,
+      checkpointVersion: 2,
       deterministicSeedHash,
       completedLaneIds,
       pendingWave: firstPendingWave,

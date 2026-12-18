@@ -2069,6 +2069,26 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     assert.deepEqual(Object.keys(preservedHoldouts).sort(), ["gate:g1", "lane:core"]);
     assert.equal(preservedHoldouts["lane:ui"], undefined, "removed lane holdout must be pruned");
 
+    // Negative control: unreadable/corrupt holdout file in preservePrivateHoldouts mode MUST fail closed and leave file intact!
+    const mCorrupt = store.createMission({ title: "Preserve Corrupt", goal: "Never erase unreadable holdouts", repoRoot: repo });
+    const corruptInit = store.planMission(mCorrupt.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v", ratchet: { metrics: [{ name: "s", baseline: 1, op: ">=" }], holdoutCmd: "node h.mjs" } }],
+      privateDir: privDir,
+    });
+    assert.equal(corruptInit.ok, true);
+    const corruptPath = privateHoldoutPath(mCorrupt.id, privDir);
+    writeFileSync(corruptPath, "{ not-valid-json", "utf8");
+    const corruptPreserve = store.planMission(mCorrupt.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", title: "Renamed", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      preservePrivateHoldouts: true,
+      privateDir: privDir,
+    });
+    assert.equal(corruptPreserve.ok, false);
+    assert.ok(corruptPreserve.errors.some((e) => /UNREADABLE_PRIVATE_HOLDOUTS/.test(e)));
+    assert.equal(existsSync(corruptPath), true, "failed preserve must NOT delete unreadable holdout file");
+
     // 7. Holdout-only extracted lane end-to-end: planMission rejects unbacked holdoutConfigured,
     //    accepts backed extraction, passes Stage 4 auditAndVerifyLane, and enforces private holdout in Stage 6 integrateMission!
     const mHo = store.createMission({ title: "Holdout-Only E2E", goal: "Deferred Stage 6 holdout-only lane", repoRoot: repo });

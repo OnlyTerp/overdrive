@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -979,5 +980,79 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     assert.notEqual(retargetRunB.intakeId, retargetRunA.intakeId, "retargeting repo must invalidate old checkpoint intakeId");
     assert.equal(retargetRunB.resumeState.restoredFromCheckpoint, false);
     assert.equal(retargetRunB.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
+
+    // 6. Legacy v1 checkpoint (hashed without repo) migrates completed lanes ONLY when saved repo matches!
+    const legacyDir = makeTempDir("stitch-legacy-v1");
+    const legacyCpFile = path.join(legacyDir, "legacy-v1.json");
+    const legacySeedHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          pulseCycle: SAMPLE_PULSE.cycle,
+          pulseEntryHash: SAMPLE_PULSE.entry_hash,
+          pulseTimestamp: SAMPLE_PULSE.timestamp,
+          rankedIds: [
+            {
+              globs: ["src/server.mjs"],
+              id: "retarget-1",
+              laneId: retargetRunA.waves[0].lanes[0].id,
+              ws: "adhd-overdrive",
+            },
+          ],
+          workspaces: [{ autonomy: "CREATE_ASSETS", slug: "adhd-overdrive" }],
+        }),
+        "utf8",
+      )
+      .digest("hex");
+    const legacyV1Data = structuredClone(retargetRunA);
+    legacyV1Data.resumeState.checkpointVersion = 1;
+    legacyV1Data.resumeState.intakeId = `stitch-intake-${legacySeedHash.slice(0, 12)}`;
+    legacyV1Data.resumeState.completedLaneIds = [retargetRunA.waves[0].lanes[0].id];
+    writeFileSync(legacyCpFile, JSON.stringify(legacyV1Data, null, 2), "utf8");
+
+    const migratedOk = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/overdrive",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: legacyCpFile,
+    });
+    assert.equal(migratedOk.resumeState.restoredFromCheckpoint, true);
+    assert.deepEqual(migratedOk.resumeState.completedLaneIds, [retargetRunA.waves[0].lanes[0].id]);
+    assert.equal(migratedOk.missionTopology.lanes.length, 0);
+
+    // Same legacy v1 checkpoint with retargeted repo MUST NOT mark the new repo lane complete!
+    const migratedMismatch = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: [
+        {
+          id: "retarget-1",
+          workspace: "adhd-overdrive",
+          repo: "OnlyTerp/adhd",
+          title: "Server fix",
+          priority: "P0",
+          altitude: "HIGH",
+          ownedGlobs: ["src/server.mjs"],
+        },
+      ],
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: legacyCpFile,
+    });
+    assert.equal(migratedMismatch.resumeState.restoredFromCheckpoint, false);
+    assert.equal(migratedMismatch.missionTopologies["OnlyTerp/adhd"].lanes.length, 1);
   });
 });

@@ -353,7 +353,9 @@ export function claimSingleAttemptKey(
     }
   } else {
     const lockPath = `${recordPath}.lock`;
-    const lockPayload = JSON.stringify({ pid: process.pid, key, at: now });
+    const reclaimLockPath = `${recordPath}.reclaim.lock`;
+    const lockToken = randomBytes(12).toString("hex");
+    const lockPayload = JSON.stringify({ pid: process.pid, key, token: lockToken, at: now });
     const tryAcquireLock = () => {
       writeFileSync(lockPath, lockPayload, {
         encoding: "utf8",
@@ -365,21 +367,48 @@ export function claimSingleAttemptKey(
     } catch (err) {
       if (err?.code === "EEXIST") {
         let reclaimed = false;
+        let reclaimHeld = false;
         try {
-          const existingLock = JSON.parse(readFileSync(lockPath, "utf8"));
-          const ownerPid = Number(existingLock?.pid);
-          if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid)) {
-            const stalePath = `${lockPath}.stale-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-            try {
-              renameSync(lockPath, stalePath);
+          // Serialize stale-lock inspection + replacement under an exclusive reclaim lock so
+          // concurrent retries inspecting the same dead lock can NEVER displace a live winner.
+          writeFileSync(reclaimLockPath, JSON.stringify({ pid: process.pid, key, token: lockToken, at: now }), {
+            encoding: "utf8",
+            flag: "wx",
+          });
+          reclaimHeld = true;
+          try {
+            const existingLock = JSON.parse(readFileSync(lockPath, "utf8"));
+            const ownerPid = Number(existingLock?.pid);
+            if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid)) {
               try {
-                unlinkSync(stalePath);
+                unlinkSync(lockPath);
               } catch {}
               tryAcquireLock();
               reclaimed = true;
+            }
+          } catch {}
+        } catch (reclaimErr) {
+          // If a previous reclaim crashed and left a dead-PID reclaim lock, reap only if owner is dead
+          // without touching lockPath directly (next retry will acquire cleanly).
+          if (reclaimErr?.code === "EEXIST") {
+            try {
+              const existingReclaim = JSON.parse(readFileSync(reclaimLockPath, "utf8"));
+              const rPid = Number(existingReclaim?.pid);
+              if (Number.isInteger(rPid) && rPid > 0 && rPid !== process.pid && !isPidAlive(rPid)) {
+                try {
+                  unlinkSync(reclaimLockPath);
+                } catch {}
+              }
             } catch {}
           }
-        } catch {}
+        } finally {
+          if (reclaimHeld) {
+            try {
+              const cur = JSON.parse(readFileSync(reclaimLockPath, "utf8"));
+              if (cur?.token === lockToken) unlinkSync(reclaimLockPath);
+            } catch {}
+          }
+        }
         if (!reclaimed) {
           throw makeAlreadyAttemptedError(key, recordPath, { key, status: "force_retry_locked" });
         }
@@ -392,7 +421,10 @@ export function claimSingleAttemptKey(
       if (!lockHeld) return;
       lockHeld = false;
       try {
-        unlinkSync(lockPath);
+        const cur = JSON.parse(readFileSync(lockPath, "utf8"));
+        if (cur?.token === lockToken) {
+          unlinkSync(lockPath);
+        }
       } catch {}
     };
     try {
@@ -1428,7 +1460,7 @@ function assertNoSymlinkPathInStaging(stagingDir, relPath) {
   if (checkDir && existsSync(checkDir)) {
     const realParent = realpathSync(checkDir);
     const relToRoot = path.relative(realRoot, realParent);
-    if (relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
+    if (relToRoot === ".." || relToRoot.startsWith(`..${path.sep}`) || relToRoot.startsWith("../") || path.isAbsolute(relToRoot)) {
       const err = new Error(
         `SYMLINK_FORBIDDEN: staging target "${relPath}" resolves outside staging root`,
       );
