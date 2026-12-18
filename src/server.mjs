@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runRsiBenchmark } from "../checks/rsi-benchmark.mjs";
 import { listAdhdSessions, readAdhdSessionDetail, buildEscalationPacket, submitToAdhdLoopback, planPodTournament } from "./adhd-bridge.mjs";
 import { getPodTournamentStatus, runPodTournament } from "./pod-tournament.mjs";
 import { extractTopologyFromAdhdSession } from "./topology-extractor.mjs";
@@ -375,6 +376,12 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         return send(200, { ok: true, results: out });
       }
 
+      if (url.pathname === "/api/rsi/benchmark") {
+        const benchmark = await runRsiBenchmark({ rootDir: body.repoRoot || REPO_ROOT });
+        store.setRsiKv("latest_benchmark", benchmark);
+        return send(200, { schemaVersion: SCHEMA_VERSION, ok: true, benchmark });
+      }
+
       if (url.pathname === "/api/rsi/scan") {
         const out = await scanRsiOpportunities(store, {
           intentionsOpts: body.intentionsOpts || {
@@ -435,6 +442,8 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         }
         const out = await runRsiVerificationCycle(store, body.candidateId, {
           worktreeRoot: body.worktreeRoot || REPO_ROOT,
+          repoRoot: body.repoRoot || null,
+          baseRef: body.baseRef || null,
           sourceBranch: body.sourceBranch || null,
           touchesFiles: Array.isArray(body.touchesFiles) ? body.touchesFiles : [],
           proposerFamily: body.proposerFamily || null,
@@ -593,7 +602,7 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
           expectedSha256: body.expectedSha256,
           remote: body.remote,
         });
-        if (ingested?.ok !== false && parseStrictBool(body.runVerify, false)) {
+        if (ingested?.ok !== false && parseStrictBool(body.runVerify, true)) {
           const verifyOut = auditAndVerifyLane(store, missionId, body.laneId, {
             runCmd: body.runCmd !== undefined ? parseStrictBool(body.runCmd, true) : true,
             ...(Number.isFinite(body.timeoutMs) ? { timeoutMs: body.timeoutMs } : {}),

@@ -262,7 +262,325 @@ function renderFocusSection(digest) {
   );
 }
 
-function renderCandidateCard(c, { loading, onCycle, onArmPromote, onArmRollback }) {
+const AUDIT_DIGEST_HEX_RE = /^[0-9a-f]{32,128}$/i;
+const auditDrafts = new Map();
+
+export function validateAuditReceiptDraft(draft, proposerFamily = "") {
+  const errors = [];
+  const normProposer = String(proposerFamily || "").trim().toLowerCase();
+  const auditorFamily = String(draft?.auditorFamily || "").trim().toLowerCase();
+  const auditorModel = String(draft?.auditorModel || "").trim();
+  const verdict = String(draft?.verdict || "").trim().toLowerCase();
+  const rawOutputDigest = String(draft?.rawOutputDigest || "").trim();
+  const receiptRef = String(draft?.receiptRef || "").trim();
+  const notes = String(draft?.notes || "").trim();
+
+  if (!auditorFamily) {
+    errors.push("Auditor family is required.");
+  } else if (normProposer && auditorFamily === normProposer) {
+    errors.push(`Auditor family ("${auditorFamily}") must differ from proposer family ("${normProposer}").`);
+  }
+  if (!auditorModel) {
+    errors.push("Auditor model is required.");
+  }
+  if (verdict !== "approve" && verdict !== "reject") {
+    errors.push('Verdict must be "approve" or "reject".');
+  }
+  if (!AUDIT_DIGEST_HEX_RE.test(rawOutputDigest)) {
+    errors.push("Raw output digest must be 32 to 128 hex characters.");
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    normalized: {
+      auditorFamily,
+      auditorModel,
+      verdict,
+      rawOutputDigest,
+      receiptRef,
+      notes,
+    },
+  };
+}
+
+function getOrInitAuditDraft(candidate, proposerFamily) {
+  const id = String(candidate?.id || "");
+  if (!auditDrafts.has(id)) {
+    const normProp = String(proposerFamily || candidate?.proposer?.family || "google").trim().toLowerCase();
+    const recFamily = String(candidate?.audit?.recommendedAuditorFamily || (normProp === "openai" ? "anthropic" : "openai"));
+    const recModel = String(candidate?.audit?.recommendedAuditorModel || (recFamily === "anthropic" ? "claude-opus-5-5" : "gpt-6-astra"));
+    auditDrafts.set(id, {
+      auditorFamily: recFamily,
+      auditorModel: recModel,
+      verdict: "approve",
+      rawOutputDigest: "",
+      receiptRef: "",
+      notes: "",
+      validationError: null,
+    });
+  }
+  return auditDrafts.get(id);
+}
+
+function renderAuditDrawer(candidate, { challengeMeta, loading, onCloseAudit, onSubmitAudit, onCycle, onCycleAndAudit }) {
+  const cid = String(candidate.id || "");
+  const fallbackMeta = candidate.metadata?.auditChallenge || {};
+  const commitSha = String(challengeMeta?.commitSha || fallbackMeta.commitSha || candidate.metadata?.verifiedCommitSha || "—");
+  const diffSha256 = String(challengeMeta?.diffSha256 || fallbackMeta.diffSha256 || candidate.metadata?.verifiedDiffSha256 || "—");
+  const proposerFamily = String(challengeMeta?.proposerFamily || fallbackMeta.proposerFamily || candidate.proposer?.family || "unknown");
+  const expiresAt = String(challengeMeta?.expiresAt || fallbackMeta.expiresAt || "—");
+  const expMs = Date.parse(challengeMeta?.expiresAt || "");
+  const isExpired = Boolean(challengeMeta?.expiresAt && (!Number.isFinite(expMs) || Date.now() > expMs));
+  const hasValidChallenge = Boolean(challengeMeta?.hasToken && !isExpired);
+
+  const draft = getOrInitAuditDraft(candidate, proposerFamily);
+  const errorEl = h(
+    "div",
+    {
+      className: `${C.banner} is-bad`,
+      role: "alert",
+      "data-rsi-audit-error": "",
+      hidden: !draft.validationError,
+    },
+    draft.validationError || "",
+  );
+
+  const familyInput = h("input", {
+    type: "text",
+    name: "auditorFamily",
+    className: "od-input",
+    value: draft.auditorFamily,
+    placeholder: "e.g. openai or anthropic",
+    "data-audit-field": "auditorFamily",
+    disabled: Boolean(loading || !hasValidChallenge),
+    oninput: (ev) => {
+      draft.auditorFamily = ev.target.value;
+    },
+  });
+  const modelInput = h("input", {
+    type: "text",
+    name: "auditorModel",
+    className: "od-input",
+    value: draft.auditorModel,
+    placeholder: "e.g. gpt-6-astra",
+    "data-audit-field": "auditorModel",
+    disabled: Boolean(loading || !hasValidChallenge),
+    oninput: (ev) => {
+      draft.auditorModel = ev.target.value;
+    },
+  });
+  const verdictSelect = h(
+    "select",
+    {
+      name: "verdict",
+      className: "od-input",
+      value: draft.verdict,
+      "data-audit-field": "verdict",
+      disabled: Boolean(loading || !hasValidChallenge),
+      onchange: (ev) => {
+        draft.verdict = ev.target.value;
+      },
+    },
+    h("option", { value: "approve", selected: draft.verdict === "approve" }, "approve"),
+    h("option", { value: "reject", selected: draft.verdict === "reject" }, "reject"),
+  );
+  const digestInput = h("input", {
+    type: "text",
+    name: "rawOutputDigest",
+    className: `od-input ${C.mono}`,
+    value: draft.rawOutputDigest,
+    placeholder: "32-128 hex SHA-256 of raw model output",
+    "data-audit-field": "rawOutputDigest",
+    disabled: Boolean(loading || !hasValidChallenge),
+    oninput: (ev) => {
+      draft.rawOutputDigest = ev.target.value;
+    },
+  });
+  const receiptInput = h("input", {
+    type: "text",
+    name: "receiptRef",
+    className: `od-input ${C.mono}`,
+    value: draft.receiptRef,
+    placeholder: "Optional external receipt ID",
+    "data-audit-field": "receiptRef",
+    disabled: Boolean(loading || !hasValidChallenge),
+    oninput: (ev) => {
+      draft.receiptRef = ev.target.value;
+    },
+  });
+  const notesInput = h("textarea", {
+    name: "notes",
+    className: "od-input",
+    rows: "2",
+    value: draft.notes,
+    placeholder: "Audit notes or rejection rationale",
+    "data-audit-field": "notes",
+    disabled: Boolean(loading || !hasValidChallenge),
+    oninput: (ev) => {
+      draft.notes = ev.target.value;
+    },
+  });
+
+  const handleSubmit = (ev) => {
+    ev?.preventDefault?.();
+    if (!hasValidChallenge) {
+      draft.validationError = "Active in-memory challenge is missing or expired. Re-test to issue a fresh challenge.";
+      errorEl.textContent = draft.validationError;
+      errorEl.hidden = false;
+      errorEl.removeAttribute?.("hidden");
+      return;
+    }
+    const currentDraft = {
+      auditorFamily: familyInput.value || draft.auditorFamily,
+      auditorModel: modelInput.value || draft.auditorModel,
+      verdict: verdictSelect.value || draft.verdict,
+      rawOutputDigest: digestInput.value || draft.rawOutputDigest,
+      receiptRef: receiptInput.value || draft.receiptRef,
+      notes: notesInput.value || draft.notes,
+    };
+    Object.assign(draft, currentDraft);
+    const check = validateAuditReceiptDraft(currentDraft, proposerFamily);
+    if (!check.ok) {
+      draft.validationError = check.errors.join(" ");
+      errorEl.textContent = draft.validationError;
+      errorEl.hidden = false;
+      errorEl.removeAttribute?.("hidden");
+      return;
+    }
+    draft.validationError = null;
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+    errorEl.setAttribute?.("hidden", "");
+    onSubmitAudit?.(cid, { ...check.normalized, modelExecuted: true });
+    auditDrafts.delete(cid);
+  };
+
+  const recoveryBox = !hasValidChallenge
+    ? h(
+        "div",
+        { className: "od-rsi-audit-recovery", role: "status", "data-rsi-challenge-missing": "" },
+        h(
+          "p",
+          { className: "od-rsi-callout-note" },
+          isExpired
+            ? "The in-memory HMAC audit challenge expired. Re-run Test upgrade to mint a fresh single-use challenge or run a live cross-family audit."
+            : "No active in-memory HMAC audit challenge exists in this browser tab (for example, after a reload). Re-run Test upgrade to issue a fresh single-use challenge or run a live cross-family audit.",
+        ),
+        h(
+          "div",
+          { className: "od-btn-row" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: `${C.btn} ${C.btnPrimary} od-btn-xs`,
+              "data-action": "rsi-retest-challenge",
+              "data-candidate-id": cid,
+              disabled: loading,
+              onclick: () => onCycle?.(cid, { runCrossFamilyAudit: false }),
+            },
+            "Re-test to issue challenge",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: `${C.btn} ${C.btnGhost} od-btn-xs`,
+              "data-action": "rsi-live-audit",
+              "data-candidate-id": cid,
+              disabled: loading,
+              onclick: () => (onCycleAndAudit ? onCycleAndAudit(cid) : onCycle?.(cid, { runCrossFamilyAudit: true })),
+            },
+            "Run live cross-family audit",
+          ),
+        ),
+      )
+    : null;
+
+  return h(
+    "section",
+    {
+      className: "od-glass-inset od-rsi-audit-drawer",
+      "aria-label": "Challenge-bound cross-family audit receipt",
+      "data-rsi-audit-drawer": "",
+      "data-candidate-id": cid,
+    },
+    h(
+      "div",
+      { className: "od-card-head" },
+      h("h3", null, `Cross-family audit receipt · ${String(candidate.title || cid)}`),
+      h(
+        "button",
+        {
+          type: "button",
+          className: `${C.btn} ${C.btnGhost} od-btn-xs`,
+          "data-action": "rsi-audit-close",
+          onclick: () => {
+            auditDrafts.delete(cid);
+            onCloseAudit?.();
+          },
+        },
+        "Close",
+      ),
+    ),
+    h(
+      "dl",
+      { className: "od-rsi-audit-meta" },
+      h("div", { className: "od-kv-row" }, h("dt", null, "commitSha"), h("dd", { className: C.mono, "data-audit-commit-sha": "" }, commitSha)),
+      h("div", { className: "od-kv-row" }, h("dt", null, "diffSha256"), h("dd", { className: C.mono, "data-audit-diff-sha256": "" }, diffSha256)),
+      h("div", { className: "od-kv-row" }, h("dt", null, "proposerFamily"), h("dd", { className: C.mono, "data-audit-proposer-family": "" }, proposerFamily)),
+      h("div", { className: "od-kv-row" }, h("dt", null, "expiresAt"), h("dd", { className: `${C.mono} ${C.tabular}`, "data-audit-expires-at": "" }, expiresAt)),
+    ),
+    recoveryBox,
+    errorEl,
+    h(
+      "form",
+      { className: "od-rsi-audit-form", onsubmit: handleSubmit },
+      h(
+        "div",
+        { className: "od-rsi-audit-grid" },
+        h("label", { className: "od-field" }, h("span", null, "Auditor family (must differ from proposer)"), familyInput),
+        h("label", { className: "od-field" }, h("span", null, "Auditor model"), modelInput),
+        h("label", { className: "od-field" }, h("span", null, "Verdict"), verdictSelect),
+        h("label", { className: "od-field" }, h("span", null, "Receipt ref (optional)"), receiptInput),
+      ),
+      h("label", { className: "od-field" }, h("span", null, "Raw output digest (32–128 hex)"), digestInput),
+      h("label", { className: "od-field" }, h("span", null, "Notes (optional)"), notesInput),
+      h(
+        "div",
+        { className: "od-btn-row" },
+        h(
+          "button",
+          {
+            type: "submit",
+            className: `${C.btn} ${C.btnPrimary} od-btn-xs`,
+            "data-action": "rsi-submit-audit",
+            "data-candidate-id": cid,
+            disabled: Boolean(loading || !hasValidChallenge),
+            onclick: handleSubmit,
+          },
+          "Submit challenge-bound receipt",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: `${C.btn} ${C.btnGhost} od-btn-xs`,
+            "data-action": "rsi-audit-cancel",
+            onclick: () => {
+              auditDrafts.delete(cid);
+              onCloseAudit?.();
+            },
+          },
+          "Cancel",
+        ),
+      ),
+    ),
+  );
+}
+
+function renderCandidateCard(c, { loading, onCycle, onCycleAndAudit, onOpenAudit, onArmPromote, onArmRollback }) {
   const tier = candidateTierMeta(c.tier);
   const st = candidateStatusMeta(c.status);
   const isPromoted = c.status === "promoted";
@@ -305,6 +623,7 @@ function renderCandidateCard(c, { loading, onCycle, onArmPromote, onArmRollback 
       )
     : null;
 
+  const isPendingAudit = c.status === "evaluated_pending_audit";
   const actionsRow = h(
     "div",
     { className: "od-btn-row od-rsi-card-actions" },
@@ -320,6 +639,32 @@ function renderCandidateCard(c, { loading, onCycle, onArmPromote, onArmRollback 
       },
       "Test upgrade",
     ),
+    h(
+      "button",
+      {
+        type: "button",
+        className: `${C.btn} ${C.btnGhost} od-btn-xs`,
+        "data-action": "rsi-cycle-audit",
+        "data-candidate-id": String(c.id || ""),
+        disabled: Boolean(loading || isPromoted),
+        onclick: () => (onCycleAndAudit ? onCycleAndAudit(c.id) : onCycle?.(c.id, { runCrossFamilyAudit: true })),
+      },
+      "Test & audit",
+    ),
+    isPendingAudit
+      ? h(
+          "button",
+          {
+            type: "button",
+            className: `${C.btn} ${C.btnGhost} od-btn-xs`,
+            "data-action": "rsi-open-audit",
+            "data-candidate-id": String(c.id || ""),
+            disabled: Boolean(loading),
+            onclick: () => onOpenAudit?.(c.id),
+          },
+          "Submit audit",
+        )
+      : null,
     isPromoted
       ? h(
           "button",
@@ -419,6 +764,10 @@ export function renderRsiView({
   onScan = null,
   onRunBenchmark = null,
   onCycle = null,
+  onCycleAndAudit = null,
+  onOpenAudit = null,
+  onCloseAudit = null,
+  onSubmitAudit = null,
   onArmPromote = null,
   onArmRollback = null,
 } = {}) {
@@ -430,6 +779,10 @@ export function renderRsiView({
   const digest = overview?.digest || null;
   const benchmark = overview?.benchmark || null;
   const candidates = Array.isArray(overview?.candidates) ? overview.candidates : [];
+  const auditDrawerId = rsi?.auditDrawerCandidateId || null;
+  const auditChallenges = rsi?.auditChallenges && typeof rsi.auditChallenges === "object" ? rsi.auditChallenges : {};
+  const auditCandidate =
+    auditDrawerId ? candidates.find((c) => c.id === auditDrawerId && c.status === "evaluated_pending_audit") || null : null;
 
   const benchScoreText =
     benchmark && typeof benchmark.score === "number" && typeof benchmark.maxScore === "number"
@@ -440,7 +793,17 @@ export function renderRsiView({
       ? (benchmark.score / benchmark.maxScore) * 100
       : null;
 
-  const dims = Array.isArray(benchmark?.dimensions) ? benchmark.dimensions : [];
+  const dims = Array.isArray(benchmark?.dimensions)
+    ? benchmark.dimensions
+    : benchmark?.dimensions && typeof benchmark.dimensions === "object"
+      ? Object.entries(benchmark.dimensions).map(([id, d]) => ({
+          id,
+          title: id.charAt(0).toUpperCase() + id.slice(1),
+          score: d?.score ?? 0,
+          maxScore: d?.maxScore ?? 20,
+          ok: (d?.regressions ?? 0) === 0,
+        }))
+      : [];
   const dimsNode = dims.length
     ? h(
         "div",
@@ -539,12 +902,30 @@ export function renderRsiView({
     }),
   );
 
+  const auditDrawer = auditCandidate
+    ? renderAuditDrawer(auditCandidate, {
+        challengeMeta: auditChallenges[auditCandidate.id] || null,
+        loading,
+        onCloseAudit,
+        onSubmitAudit,
+        onCycle,
+        onCycleAndAudit,
+      })
+    : null;
+
   const columns = h(
     "div",
     { className: "od-rsi-cols" },
     renderFocusSection(digest),
-    renderCandidatesSection(candidates, { loading, onCycle, onArmPromote, onArmRollback }),
+    renderCandidatesSection(candidates, {
+      loading,
+      onCycle,
+      onCycleAndAudit,
+      onOpenAudit,
+      onArmPromote,
+      onArmRollback,
+    }),
   );
 
-  setChildren(container, h("div", { className: C.rsiPanel }, header, errorBanner, statsGrid, columns));
+  setChildren(container, h("div", { className: C.rsiPanel }, header, errorBanner, statsGrid, auditDrawer, columns));
 }

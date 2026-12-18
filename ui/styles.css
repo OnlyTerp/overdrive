@@ -2872,3 +2872,65 @@ button:disabled {
 .od-rsi-card-actions {
   margin-top: 2px;
 }
+
+.od-rsi-audit-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-left: 3px solid var(--accent);
+}
+
+.od-rsi-audit-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 12px;
+}
+
+@media (max-width: 820px) {
+  .od-rsi-audit-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.od-rsi-audit-meta dt {
+  color: var(--paper-3);
+  flex-shrink: 0;
+}
+
+.od-rsi-audit-meta dd {
+  margin: 0;
+  color: var(--paper-text);
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.od-rsi-audit-recovery {
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.od-rsi-audit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.od-rsi-audit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .od-rsi-audit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
