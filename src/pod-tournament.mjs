@@ -256,7 +256,11 @@ async function adhdJsonFetch(originUrl, pathname, { method = "POST", body = unde
       json = { raw: text };
     }
     if (!res.ok) {
-      throw httpError(res.status >= 400 && res.status < 600 ? res.status : 502, `ADHD ${method} ${pathname} failed (${res.status}): ${text.slice(0, 300)}`);
+      throw httpError(
+        res.status >= 400 && res.status < 600 ? res.status : 502,
+        `ADHD ${method} ${pathname} failed (${res.status}): ${text.slice(0, 300)}`,
+        { adhdStatus: res.status, adhdBody: json, adhdText: text },
+      );
     }
     return { status: res.status, text, json };
   } finally {
@@ -264,18 +268,81 @@ async function adhdJsonFetch(originUrl, pathname, { method = "POST", body = unde
   }
 }
 
-function buildAdhdStartBody({ requestId, goal, context, contextFile, configuration }) {
+function extractAdhdErrorText(err) {
+  return [
+    err?.adhdBody?.code,
+    err?.adhdBody?.error,
+    err?.adhdBody?.message,
+    err?.adhdBody?.detail,
+    err?.adhdText,
+    err?.message,
+  ]
+    .filter((p) => typeof p === "string" && p.trim())
+    .join(" | ");
+}
+
+/** Recognize ADHD reused/conflicting requestId responses across both HTTP 409 and hardened HTTP 400. */
+export function isAdhdRequestIdConflictError(err) {
+  if (!err) return false;
+  if (err.status === 409 || err.adhdStatus === 409) return true;
+  if (err.status !== 400 && err.adhdStatus !== 400) return false;
+  const code = String(err?.adhdBody?.code || err?.code || "").trim();
+  if (
+    /request[\s_-]?id.*(conflict|reus(?:e|ed|ing)|duplicate|mismatch|exists|in[\s_-]?use)|idempotency.*(conflict|mismatch)/i.test(
+      code,
+    )
+  ) {
+    return true;
+  }
+  const text = extractAdhdErrorText(err);
+  return (
+    /\brequest[\s_-]?id\b[^.\n]{0,140}\b(conflict|duplicate|already\s+(?:exists|used|in\s+use|bound|registered|assigned)|reus(?:e|ed|ing)|in\s+use|mismatch|different|belongs\s+to|another\s+(?:workspace|session|run|request|payload))\b/i.test(
+      text,
+    ) ||
+    /\b(conflict|duplicate|reus(?:e|ed|ing)|already\s+(?:exists|used|in\s+use))\b[^.\n]{0,80}\brequest[\s_-]?id\b/i.test(
+      text,
+    ) ||
+    /\bidempotency\b[^.\n]{0,80}\b(conflict|mismatch|different|already\s+(?:used|exists))\b/i.test(text)
+  );
+}
+
+/** Recognize ADHD missing/unknown workspace or session errors across both HTTP 404 and hardened HTTP 400. */
+export function isAdhdMissingWorkspaceError(err) {
+  if (!err) return false;
+  if (err.status === 404 || err.adhdStatus === 404) return true;
+  if (err.status !== 400 && err.adhdStatus !== 400) return false;
+  const code = String(err?.adhdBody?.code || err?.code || "").trim();
+  if (/^(?:workspace|session|run)_not_found$|^unknown_(?:workspace|session|run)$|^not_found$/i.test(code)) {
+    return true;
+  }
+  const text = extractAdhdErrorText(err);
+  return (
+    /\b(?:unknown|nonexistent|no\s+such|cannot\s+find|could\s+not\s+find)\s+(?:adhd\s+)?(?:workspace|session|run|session\s*id)\b/i.test(
+      text,
+    ) ||
+    /\bmissing\s+(?:adhd\s+)?(?:workspace|session|run)\b/i.test(text) ||
+    /\b(?:workspace|session|run|session\s*id)\b[^.\n]{0,140}\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+missing|unknown|deleted|removed)\b/i.test(
+      text,
+    ) ||
+    /\bno\s+(?:workspace|session|run)\b[^.\n]{0,80}\b(?:found|exists|for|with|matching)\b/i.test(text)
+  );
+}
+
+function buildAdhdStartBody({ requestId, goal, goalFile, context, contextFile, configuration }) {
   const normReqId = String(requestId || "").trim();
   const normGoal = String(goal || "").trim();
   if (!normReqId) throw httpError(400, "ADHD runtime start requires a deterministic requestId.");
+  if (goalFile !== undefined && goalFile !== null && String(goalFile).trim() !== "") {
+    throw httpError(400, "ADHD HTTP /api/runtime/start forbids goalFile paths; pass inline goal instead.");
+  }
   if (!normGoal) throw httpError(400, "ADHD runtime start requires a non-empty goal.");
   const hasContext = context !== undefined && context !== null;
   const hasContextFile = contextFile !== undefined && contextFile !== null && String(contextFile).trim() !== "";
-  if (hasContext && hasContextFile) {
-    throw httpError(400, "ADHD runtime start forbids passing both context and contextFile simultaneously.");
+  if (hasContextFile) {
+    throw httpError(400, "ADHD HTTP /api/runtime/start forbids contextFile paths; pass inline context instead.");
   }
-  if (hasContextFile && !path.isAbsolute(String(contextFile))) {
-    throw httpError(400, `ADHD runtime start requires an absolute contextFile path; got "${String(contextFile)}".`);
+  if (hasContext && Buffer.byteLength(String(context), "utf8") > SEED_CONTEXT_MAX_BYTES) {
+    throw httpError(400, `ADHD runtime start inline context exceeds ${SEED_CONTEXT_MAX_BYTES} bytes.`);
   }
   let cleanConfig;
   try {
@@ -287,7 +354,6 @@ function buildAdhdStartBody({ requestId, goal, context, contextFile, configurati
     requestId: normReqId,
     goal: normGoal,
     ...(hasContext ? { context: String(context) } : {}),
-    ...(hasContextFile ? { contextFile: String(contextFile) } : {}),
     configuration: cleanConfig,
   };
 }
@@ -331,7 +397,7 @@ async function startAdhdSessionWithRetry(
       );
       return { ...started, attempt, requestId };
     } catch (err) {
-      const isConflict = err?.status === 409 || /request\s*id.*conflict|duplicate.*request\s*id/i.test(String(err?.message || ""));
+      const isConflict = isAdhdRequestIdConflictError(err);
       if (isConflict && tries < MAX_REQUEST_ID_CONFLICT_RETRIES) {
         attempt += 1;
         continue;
@@ -574,6 +640,7 @@ export async function runPodTournament(
     const pass1Docs = [];
     for (const pod of plan.pass1Pods) {
       let rec = pass1ByPodId.get(pod.podId);
+      let markdown = "";
       for (let recovery = 0; recovery <= 1; recovery += 1) {
         try {
           await pollAdhdSessionUntilDone(originUrl, rec.sessionId, {
@@ -581,9 +648,15 @@ export async function runPodTournament(
             pollIntervalMs: safePoll,
             timeoutMs: safeTimeout,
           });
+          markdown = await fetchAdhdFullDocument(originUrl, rec.sessionId, {
+            fetchImpl,
+            timeoutMs: safeTimeout,
+            dataDir: resolvedAdhdDir,
+          });
           break;
         } catch (err) {
-          const isDead = Boolean(err?.adhdTerminalFailed) || (rec._reusedPreexisting && err?.status === 404);
+          const isDead =
+            Boolean(err?.adhdTerminalFailed) || (rec._reusedPreexisting && isAdhdMissingWorkspaceError(err));
           if (isDead) {
             rec.status = err?.adhdState || "failed";
             rec.error = String(err?.message || err);
@@ -599,11 +672,6 @@ export async function runPodTournament(
           throw err;
         }
       }
-      const markdown = await fetchAdhdFullDocument(originUrl, rec.sessionId, {
-        fetchImpl,
-        timeoutMs: safeTimeout,
-        dataDir: resolvedAdhdDir,
-      });
       rec.status = "completed";
       rec.bytes = Buffer.byteLength(markdown, "utf8");
       delete rec.error;
@@ -621,10 +689,17 @@ export async function runPodTournament(
       ]
         .filter(Boolean)
         .join("\n\n");
+      const targetSeedLimit = Math.max(
+        4096,
+        Math.min(SEED_CONTEXT_MAX_BYTES, Math.trunc(Number(maxSeedBytes) || DEFAULT_SEED_TARGET_BYTES)),
+      );
       const guidanceBytes = apexGuidanceBlock ? Buffer.byteLength(`${apexGuidanceBlock}\n\n`, "utf8") : 0;
-      const effectiveMaxBytes = Math.max(4096, Math.min(SEED_CONTEXT_MAX_BYTES, Math.trunc(Number(maxSeedBytes) || DEFAULT_SEED_TARGET_BYTES)) - guidanceBytes);
+      const effectiveMaxBytes = Math.max(4096, targetSeedLimit - guidanceBytes);
       const compacted = compactPass1Outputs(pass1Docs, { goal: plan.goal, maxBytes: effectiveMaxBytes });
-      const seedMarkdown = apexGuidanceBlock ? `${apexGuidanceBlock}\n\n${compacted.markdown}` : compacted.markdown;
+      let seedMarkdown = apexGuidanceBlock ? `${apexGuidanceBlock}\n\n${compacted.markdown}` : compacted.markdown;
+      if (Buffer.byteLength(seedMarkdown, "utf8") > SEED_CONTEXT_MAX_BYTES) {
+        seedMarkdown = sliceUtf8End(seedMarkdown, SEED_CONTEXT_MAX_BYTES);
+      }
       const { seedDir, seedPath } = resolveContainedSeedPath(store.dataDir, id);
       mkdirSync(seedDir, { recursive: true });
       writeFileSync(seedPath, seedMarkdown, "utf8");
@@ -662,7 +737,7 @@ export async function runPodTournament(
             phaseKey: "apex",
             startAttempt,
             goal: plan.pass2Apex.goal || `${plan.goal} [Pass 2 Apex Synthesis]`,
-            contextFile: seedPath,
+            context: seedMarkdown,
             configuration: plan.pass2Apex.configuration,
             onAttempt: ({ attempt, requestId }) => {
               pass2Meta.attempt = attempt;
@@ -725,9 +800,15 @@ export async function runPodTournament(
             pollIntervalMs: safePoll,
             timeoutMs: safeTimeout,
           });
+          finalDoc = await fetchAdhdFullDocument(originUrl, pass2SessionId, {
+            fetchImpl,
+            timeoutMs: safeTimeout,
+            dataDir: resolvedAdhdDir,
+          });
           break;
         } catch (err) {
-          const isDead = Boolean(err?.adhdTerminalFailed) || (pass2ReusedPreexisting && err?.status === 404);
+          const isDead =
+            Boolean(err?.adhdTerminalFailed) || (pass2ReusedPreexisting && isAdhdMissingWorkspaceError(err));
           if (isDead) {
             pass2Meta.status = err?.adhdState || "failed";
             pass2Meta.error = String(err?.message || err);
@@ -747,12 +828,6 @@ export async function runPodTournament(
       pass2Meta.status = "completed";
       delete pass2Meta.error;
       persist({ pass2SessionId, pass2Meta: { ...pass2Meta } });
-
-      finalDoc = await fetchAdhdFullDocument(originUrl, pass2SessionId, {
-        fetchImpl,
-        timeoutMs: safeTimeout,
-        dataDir: resolvedAdhdDir,
-      });
       finalSource = `apex:${pass2SessionId}`;
     }
 

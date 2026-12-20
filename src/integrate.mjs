@@ -17,6 +17,8 @@ import {
   assertMutableRealMission,
   classifyUntrackedPaths,
   cleanupWorktrees,
+  computeCommittedLaneTreeSha256,
+  computeLaneVerificationSnapshot,
   DEFAULT_IGNORE_UNTRACKED_GLOBS,
   laneScratchEnv,
   mountReadOnlyJunctions,
@@ -475,35 +477,156 @@ export async function integrateMission(
         );
       }
 
-      const unverified = effectiveLanes.filter((l) => l.status !== "verified");
+      const unverified = effectiveLanes.filter(
+        (l) =>
+          l.status !== "verified" ||
+          l.lastVerify?.ok !== true ||
+          l.lastVerify?.ranCommand !== true ||
+          !l.lastVerify?.verifiedFreezeCommit ||
+          l.lastVerify.verifiedFreezeCommit !== m.freezeCommit ||
+          !l.lastVerify?.verifiedHeadSha ||
+          !l.lastVerify?.verifiedTreeSha256 ||
+          !l.lastVerify?.verifiedStateSha256,
+      );
       if (unverified.length > 0) {
         throw new Error(
           `UNVERIFIED_LANES: cannot integrate unverified lane(s): ${unverified.map((l) => `${l.id}(${l.status})`).join(", ")}`,
         );
       }
 
-      // 1. Ensure any verified dirty owned changes in lane worktrees are committed cleanly (never staging ignored globs).
+      // 1a. Fail-closed verification snapshot audit across ALL lanes BEFORE committing or merging any lane.
+      //     Blocks post-verify dirty edits, new commits, branch ref moves, and cloud ingestions.
+      const laneAuditPlans = [];
       for (const lane of effectiveLanes) {
-        commitCleanOwnedWorktreeEdits(lane, m, extraIgnore);
+        const lv = lane.lastVerify;
+        const hasWorktree = Boolean(lane.worktreePath && existsSync(lane.worktreePath));
+        if (hasWorktree) {
+          const auditOpts = {
+            ownedRegions: lane.ownedRegions || [],
+            ignoreUntrackedGlobs: [...(lane.ignoreUntrackedGlobs || []), ...extraIgnore],
+            readOnlyMounts: lane.readOnlyMounts || [],
+          };
+          const currentAudit = computeLaneVerificationSnapshot(m, lane, lane.worktreePath, auditOpts);
+          if (currentAudit.tamperedContracts.length > 0) {
+            throw new Error(
+              `CONTRACT_TAMPERED: lane "${lane.id}" modified contract(s) after verification: ${currentAudit.tamperedContracts.map((t) => t.path).join(", ")}`,
+            );
+          }
+          if (currentAudit.outOfScopeFiles.length > 0) {
+            throw new Error(
+              `SCOPE_VIOLATION: lane "${lane.id}" touched out-of-scope file(s) after verification: ${currentAudit.outOfScopeFiles.join(", ")}`,
+            );
+          }
+
+          const matchesVerifiedDirect =
+            currentAudit.headSha === lv.verifiedHeadSha &&
+            currentAudit.stateSha256 === lv.verifiedStateSha256 &&
+            currentAudit.treeSha256 === lv.verifiedTreeSha256;
+          const matchesVerifiedAutoCommit =
+            Boolean(lv.verifiedCommitSha && lv.verifiedCommitStateSha256) &&
+            !currentAudit.hasUncommittedChanges &&
+            currentAudit.headSha === lv.verifiedCommitSha &&
+            currentAudit.stateSha256 === lv.verifiedCommitStateSha256 &&
+            currentAudit.treeSha256 === lv.verifiedTreeSha256;
+
+          if (!matchesVerifiedDirect && !matchesVerifiedAutoCommit) {
+            throw new Error(
+              `UNVERIFIED_LANE_MUTATED: lane "${lane.id}" worktree or git state changed after verification; re-run auditAndVerifyLane before integrating.`,
+            );
+          }
+          laneAuditPlans.push({
+            lane,
+            hasWorktree: true,
+            auditOpts,
+            currentAudit,
+            needsCommit: matchesVerifiedDirect && currentAudit.hasUncommittedChanges,
+          });
+        } else {
+          if (lv.hasUncommittedChanges && !lv.verifiedCommitSha) {
+            throw new Error(
+              `UNVERIFIED_LANE_MUTATED: lane "${lane.id}" was verified with uncommitted edits but worktree is missing; re-run auditAndVerifyLane.`,
+            );
+          }
+          const expectedCommitSha = lv.verifiedCommitSha || lv.verifiedHeadSha;
+          const ref = lane.branchName || `overdrive/${m.slug}/${lane.id}`;
+          const refCheck = runGit(m.repoRoot, ["rev-parse", "--verify", ref], { allowFail: true });
+          if (refCheck.status !== 0) {
+            throw new Error(`MISSING_LANE_REF: branch/ref "${ref}" for lane "${lane.id}" not found.`);
+          }
+          const refSha = refCheck.stdout.trim();
+          if (refSha !== expectedCommitSha) {
+            throw new Error(
+              `UNVERIFIED_LANE_MUTATED: lane "${lane.id}" branch ref "${ref}" (${refSha.slice(0, 8)}) diverged from verified commit (${expectedCommitSha.slice(0, 8)}).`,
+            );
+          }
+          const committedTreeSha = computeCommittedLaneTreeSha256(m, m.repoRoot, refSha);
+          if (committedTreeSha !== lv.verifiedTreeSha256) {
+            throw new Error(
+              `UNVERIFIED_LANE_MUTATED: lane "${lane.id}" committed tree no longer matches verified snapshot.`,
+            );
+          }
+          laneAuditPlans.push({
+            lane,
+            hasWorktree: false,
+            ref,
+            expectedCommitSha: refSha,
+          });
+        }
       }
 
-      // 2. Collect every lane's branch diff against freezeCommit & check file ownership / collisions.
+      // 1b. Commit ONLY already-verified dirty owned changes and re-confirm identical tree digest + pinned ref.
       const laneRefs = new Map();
+      for (const plan of laneAuditPlans) {
+        const { lane } = plan;
+        const lv = lane.lastVerify;
+        if (plan.hasWorktree) {
+          let expectedCommitSha = plan.currentAudit.headSha;
+          if (plan.needsCommit) {
+            commitCleanOwnedWorktreeEdits(lane, m, extraIgnore);
+            const postCommitAudit = computeLaneVerificationSnapshot(m, lane, lane.worktreePath, plan.auditOpts);
+            if (
+              postCommitAudit.tamperedContracts.length > 0 ||
+              postCommitAudit.outOfScopeFiles.length > 0 ||
+              postCommitAudit.hasUncommittedChanges ||
+              postCommitAudit.treeSha256 !== lv.verifiedTreeSha256
+            ) {
+              throw new Error(
+                `UNVERIFIED_LANE_MUTATED: lane "${lane.id}" tree changed while committing verified edits; re-run auditAndVerifyLane.`,
+              );
+            }
+            expectedCommitSha = postCommitAudit.headSha;
+            store.recordLaneVerifiedCommit(m.id, lane.id, {
+              verifiedCommitSha: postCommitAudit.headSha,
+              verifiedCommitStateSha256: postCommitAudit.stateSha256,
+            });
+          }
+          const ref =
+            lane.branchName ||
+            gitText(lane.worktreePath, ["rev-parse", "HEAD"]).trim() ||
+            `overdrive/${m.slug}/${lane.id}`;
+          const refCheck = runGit(m.repoRoot, ["rev-parse", "--verify", ref], { allowFail: true });
+          if (refCheck.status !== 0) {
+            throw new Error(`MISSING_LANE_REF: branch/ref "${ref}" for lane "${lane.id}" not found.`);
+          }
+          const refSha = refCheck.stdout.trim();
+          if (refSha !== expectedCommitSha) {
+            throw new Error(
+              `UNVERIFIED_LANE_MUTATED: lane "${lane.id}" branch ref "${ref}" (${refSha.slice(0, 8)}) diverged from verified commit (${expectedCommitSha.slice(0, 8)}).`,
+            );
+          }
+          laneRefs.set(lane.id, { ref, sha: expectedCommitSha });
+        } else {
+          laneRefs.set(lane.id, { ref: plan.ref, sha: plan.expectedCommitSha });
+        }
+      }
+
+      // 2. Collect every lane's verified branch diff against freezeCommit & check file ownership / collisions.
       const fileToLanes = new Map();
       const allTouchedByLanes = new Set();
       const contractSet = new Set((m.contracts || []).map((c) => c.path));
 
       for (const lane of effectiveLanes) {
-        const ref =
-          lane.branchName ||
-          (lane.worktreePath && existsSync(lane.worktreePath) ? gitText(lane.worktreePath, ["rev-parse", "HEAD"]).trim() : null) ||
-          `overdrive/${m.slug}/${lane.id}`;
-        const refCheck = runGit(m.repoRoot, ["rev-parse", "--verify", ref], { allowFail: true });
-        if (refCheck.status !== 0) {
-          throw new Error(`MISSING_LANE_REF: branch/ref "${ref}" for lane "${lane.id}" not found.`);
-        }
-        const sha = refCheck.stdout.trim();
-        laneRefs.set(lane.id, { ref, sha });
+        const { sha } = laneRefs.get(lane.id);
 
         const nsBuf = spawnSync(
           "git",

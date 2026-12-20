@@ -233,6 +233,7 @@ export function acquireSlot(
         `SLOT_BUSY: unable to acquire slot for "${resourceKey}" (limit=${effectiveLimit}) within ${waitMs}ms`,
       );
       err.code = "SLOT_BUSY";
+      err.status = 503;
       throw err;
     }
     sleepSync(Math.min(25, remaining));
@@ -258,6 +259,7 @@ async function acquireSlotAsync(
         `SLOT_BUSY: unable to acquire slot for "${resourceKey}" (limit=${effectiveLimit}) within ${waitMs}ms`,
       );
       err.code = "SLOT_BUSY";
+      err.status = 503;
       throw err;
     }
     await sleepAsync(Math.min(25, remaining));

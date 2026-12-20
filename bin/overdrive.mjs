@@ -238,7 +238,7 @@ if (cmd === "mcp") {
   }
   const store = new OverdriveStore(dataDir);
   try {
-    const out = auditAndVerifyLane(store, missionId, laneId, { runCmd: !has("--no-run") });
+    const out = await auditAndVerifyLane(store, missionId, laneId, { runCmd: !has("--no-run") });
     console.log(JSON.stringify(out.result, null, 2));
     if (!out.result.ok) process.exit(1);
   } finally {

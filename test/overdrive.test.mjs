@@ -5,7 +5,8 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { buildEscalationPacket, listAdhdSessions, readAdhdSessionDetail } from "../src/adhd-bridge.mjs";
 import { install } from "../src/install.mjs";
-import { TOOLS, createToolHandler, handleJsonRpc } from "../src/mcp.mjs";
+import { TOOLS, createToolHandler, handleJsonRpc, runStdioMcp } from "../src/mcp.mjs";
+import { PassThrough } from "node:stream";
 import { fileMatchesAnyGlob, fileMatchesGlob, globOverlaps, normalizeRelPattern, validateTopology } from "../src/partition.mjs";
 import { assertModelPolicy, resolveMissionRouting } from "../src/routing.mjs";
 import { startStudioServer } from "../src/server.mjs";
@@ -450,5 +451,137 @@ describe("ADHD bridge, HTTP studio security & stdio MCP", () => {
     assert.equal(real[0].ok, true);
     const cursorCfg = JSON.parse(readFileSync(path.join(fakeHome, ".cursor", "mcp.json"), "utf8"));
     assert.ok(cursorCfg.mcpServers.overdrive);
+  });
+
+  it("7495cdd0: stdio MCP awaits in-flight async tool handlers on stdin EOF and enforces strict boolean flags against string 'false' bypasses", async () => {
+    const repo = initTempGitRepo();
+    const dataDir = makeTempDir("mcp-w5-stdio");
+    const store = new OverdriveStore(dataDir);
+    const m = store.createMission({ title: "Stdio Async & Bool Test", goal: "Verify EOF drain & strict bools", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          title: "Core",
+          ownedGlobs: ["src/core/**"],
+          offload: "local",
+          verifyCmd: "node -e \"setTimeout(() => console.log('ASYNC_VERIFY_OK'), 250)\"",
+        },
+      ],
+      gates: [
+        {
+          id: "g1",
+          title: "Gate",
+          cmd: "node -e \"console.log('GATE_OK')\"",
+          offload: "local",
+          required: true,
+        },
+      ],
+    });
+
+    // 1. Strict boolean negative controls: string "false" MUST NOT bypass safeguards in freeze, verify, or gate!
+    const handler = createToolHandler(store);
+    // Dirty frozen contract + allowDirtyContracts: "false" MUST fail closed (NOT coerce Boolean("false") === true!)
+    writeFileSync(path.join(repo, "src", "contracts.mjs"), "export const dirty = true;\n", "utf8");
+    await assert.rejects(
+      () => handler("overdrive_freeze", { missionId: m.id, allowDirtyContracts: "false", provisionWorktrees: "false" }),
+      /committed\/clean|dirty/i,
+      'allowDirtyContracts: "false" must NOT coerce to true',
+    );
+    // Clean contract, then freeze with provisionWorktrees: "false" MUST skip worktree provisioning!
+    spawnSync("git", ["-C", repo, "checkout", "--", "src/contracts.mjs"], { shell: false, windowsHide: true });
+    const freezeNoWt = await handler("overdrive_freeze", {
+      missionId: m.id,
+      allowDirtyContracts: "false",
+      provisionWorktrees: "false",
+    });
+    assert.equal(freezeNoWt.mission.lanes[0].worktreePath, null, 'provisionWorktrees: "false" must NOT provision worktrees');
+
+    // Provision worktree normally, then verify with runCmd: "false" & useAipc: "false"
+    provisionWorktrees(store, m.id);
+    const verifyNoRun = await handler("overdrive_verify", {
+      missionId: m.id,
+      laneId: "core",
+      runCmd: "false",
+      useAipc: "false",
+    });
+    assert.equal(verifyNoRun.result.ranCommand, false, 'runCmd: "false" must NOT execute verifyCmd');
+    assert.equal(verifyNoRun.mission.lanes[0].status, "scope_ok");
+
+    // Gate with cleanupWorktrees: "false" MUST NOT report cleanupSkippedReason
+    const gateNoCleanup = await handler("overdrive_gate", {
+      missionId: m.id,
+      gateId: "g1",
+      cleanupWorktrees: "false",
+    });
+    assert.equal(gateNoCleanup.result.ok, true);
+    assert.equal(gateNoCleanup.cleanupSkippedReason, undefined, 'cleanupWorktrees: "false" must NOT coerce to true');
+
+    // Verify lane cleanly so overdrive_integrate can run asynchronously over stdio MCP with immediate stdin EOF!
+    const vPass = await auditAndVerifyLane(store, m.id, "core");
+    assert.equal(vPass.result.ok, true);
+    store.close();
+
+    // 2. Live child-process stdio MCP: pipe initialize + async overdrive_integrate (dry-run) and IMMEDIATELY close stdin!
+    const childOut = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["bin/overdrive.mjs", "mcp", "--data", dataDir], {
+        cwd: path.resolve(import.meta.dirname, ".."),
+        shell: false,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      child.on("error", reject);
+
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }) + "\n");
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "overdrive_integrate",
+            arguments: { missionId: m.id, promoteToRepoRoot: false, runGates: true, runHoldouts: false },
+          },
+        }) + "\n",
+      );
+      child.stdin.end();
+    });
+    assert.equal(childOut.code, 0, childOut.stderr);
+    const replies = childOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(replies.length, 2, `expected 2 replies before exit, got: ${childOut.stdout}`);
+    const intReply = replies.find((r) => r.id === 2);
+    assert.ok(intReply);
+    assert.notEqual(intReply.result?.isError, true, `async stdio tool must not fail on stdin EOF: ${JSON.stringify(intReply)}`);
+    assert.equal(intReply.result?.structuredContent?.ok, true);
+
+    // 3. In-process runStdioMcp stream check with immediate EOF on async tool
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    let streamedText = "";
+    outStream.on("data", (c) => (streamedText += c.toString("utf8")));
+    const handle = runStdioMcp(dataDir, { input: inStream, output: outStream });
+    inStream.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "overdrive_integrate", arguments: { missionId: m.id, promoteToRepoRoot: false, runGates: true } },
+      }) + "\n",
+    );
+    inStream.end();
+    await handle.done;
+    const parsedStream = JSON.parse(streamedText.trim());
+    assert.equal(parsedStream.id, 9);
+    assert.equal(parsedStream.result?.structuredContent?.ok, true);
+
+    const storeCleanup = new OverdriveStore(dataDir);
+    cleanupFns.push(() => storeCleanup.close());
+    cleanupWorktrees(storeCleanup, m.id);
   });
 });

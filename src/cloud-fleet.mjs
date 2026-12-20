@@ -62,6 +62,14 @@ const SECRET_CHECK_PATTERNS = [
   { name: "aws_access_key", re: /\bAKIA[0-9A-Z]{16}\b/g },
   { name: "devin_token", re: /\bdevin-session-token\$[^\s"']+/g },
   {
+    name: "url_credentials",
+    re: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@"'`]*:[^/\s@"'`]+@(?:localhost|\[[0-9a-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+)(?::\d+)?/gi,
+  },
+  {
+    name: "http_url_userinfo",
+    re: /\b(?:https?|git\+https?):\/\/[^/\s@"'`]+@(?:localhost|\[[0-9a-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+)(?::\d+)?/gi,
+  },
+  {
     name: "env_secret_assignment",
     re: /\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|OAUTH_TOKEN|PRIVATE_KEY|PASSWORD|SECRET|TOKEN)\s*=\s*['"]?[^\s'"`]{6,}['"]?/g,
   },
@@ -78,7 +86,93 @@ const SENSITIVE_ATTACH_NAMES = new Set([
   "credentials.json",
 ]);
 const SENSITIVE_PATH_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".kube"]);
-const MAX_ATTACH_SCAN_BYTES = 1024 * 1024;
+const ATTACH_SCAN_CHUNK_BYTES = 256 * 1024;
+const ATTACH_SCAN_OVERLAP_BYTES = 8 * 1024;
+const MAX_ATTACH_STREAM_SCAN_BYTES = 64 * 1024 * 1024;
+const HTTP_USERINFO_SCHEMES = new Set(["http", "https", "git+http", "git+https", "ftp", "ftps"]);
+
+function scanTextPatternsOnly(str) {
+  const hits = [];
+  for (const { name, re } of SECRET_CHECK_PATTERNS) {
+    const rx = new RegExp(re.source, re.flags.replace("g", ""));
+    if (rx.test(str)) hits.push(name);
+  }
+  return hits;
+}
+
+/** Detect embedded credentials/userinfo in a git remote or repository URL. */
+export function detectRepoUrlCredentials(rawRepo) {
+  const s = String(rawRepo || "").trim();
+  if (!s) return [];
+  const hits = [];
+  const schemeMatch = s.match(/^([a-z][a-z0-9+.-]*):\/\/([^/\s]+)([/?#].*)?$/i);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    const authority = schemeMatch[2];
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx !== -1) {
+      const userinfo = authority.slice(0, atIdx);
+      if (HTTP_USERINFO_SCHEMES.has(scheme)) {
+        if (userinfo.length > 0) hits.push("repo_url_credentials");
+      } else if (userinfo.includes(":") || scanTextPatternsOnly(userinfo).length > 0) {
+        hits.push("repo_url_credentials");
+      }
+    }
+  } else {
+    const scpMatch = s.match(/^([^/\s@]+)@([^/\s:]+):(.+)$/);
+    if (scpMatch) {
+      const userinfo = scpMatch[1];
+      if (userinfo.includes(":") || scanTextPatternsOnly(userinfo).length > 0) {
+        hits.push("repo_url_credentials");
+      }
+    }
+  }
+  for (const h of scanTextPatternsOnly(s)) {
+    hits.push(`repo_url_secret:${h}`);
+  }
+  return Array.from(new Set(hits));
+}
+
+/** Strip embedded URL userinfo/passwords from a repository URL while keeping safe host/path intact. */
+export function stripRepoUrlCredentials(rawRepo) {
+  const s = String(rawRepo || "").trim();
+  if (!s) return s;
+  const schemeMatch = s.match(/^([a-z][a-z0-9+.-]*):\/\/([^/\s]+)([/?#].*)?$/i);
+  if (schemeMatch) {
+    const schemeRaw = schemeMatch[1];
+    const scheme = schemeRaw.toLowerCase();
+    const authority = schemeMatch[2];
+    const rest = schemeMatch[3] || "";
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx !== -1) {
+      const userinfo = authority.slice(0, atIdx);
+      const hostPort = authority.slice(atIdx + 1);
+      if (HTTP_USERINFO_SCHEMES.has(scheme)) {
+        return `${schemeRaw}://${hostPort}${rest}`;
+      }
+      const colonIdx = userinfo.indexOf(":");
+      const userOnly = colonIdx === -1 ? userinfo : userinfo.slice(0, colonIdx);
+      if (userOnly && scanTextPatternsOnly(userOnly).length === 0) {
+        return `${schemeRaw}://${userOnly}@${hostPort}${rest}`;
+      }
+      return `${schemeRaw}://${hostPort}${rest}`;
+    }
+    return s;
+  }
+  const scpMatch = s.match(/^([^/\s@]+)@([^/\s:]+):(.+)$/);
+  if (scpMatch) {
+    const userinfo = scpMatch[1];
+    const host = scpMatch[2];
+    const rest = scpMatch[3];
+    const colonIdx = userinfo.indexOf(":");
+    const userOnly = colonIdx === -1 ? userinfo : userinfo.slice(0, colonIdx);
+    if (userOnly && scanTextPatternsOnly(userOnly).length === 0) {
+      return `${userOnly}@${host}:${rest}`;
+    }
+    return `${host}:${rest}`;
+  }
+  return s;
+}
 
 function sanitizeKeyPart(raw) {
   return String(raw || "unknown")
@@ -191,23 +285,42 @@ export function scanForSecrets(text, attachFiles = []) {
       const st = fstatSync(fd);
       if (!st.isFile()) {
         hits.push(`attach_unreadable:${base || rawPath}`);
-      } else {
-        const toRead = Math.min(st.size, MAX_ATTACH_SCAN_BYTES);
-        if (toRead > 0) {
-          const buf = Buffer.allocUnsafe(toRead);
-          let offset = 0;
-          while (offset < toRead) {
-            const n = readSync(fd, buf, offset, toRead - offset, offset);
+      } else if (st.size > MAX_ATTACH_STREAM_SCAN_BYTES) {
+        hits.push(`attach_too_large_unscanned:${base || rawPath}`);
+      } else if (st.size > 0) {
+        const chunkBuf = Buffer.allocUnsafe(Math.min(st.size, ATTACH_SCAN_CHUNK_BYTES));
+        let tailBuf = Buffer.alloc(0);
+        let fileOffset = 0;
+        const foundNames = new Set();
+        let foundDotenv = false;
+        while (fileOffset < st.size) {
+          const toRead = Math.min(chunkBuf.length, st.size - fileOffset);
+          let bytesRead = 0;
+          while (bytesRead < toRead) {
+            const n = readSync(fd, chunkBuf, bytesRead, toRead - bytesRead, fileOffset + bytesRead);
             if (n <= 0) break;
-            offset += n;
+            bytesRead += n;
           }
-          const content = buf.subarray(0, offset).toString("utf8");
+          if (bytesRead <= 0) break;
+          const curSlice = chunkBuf.subarray(0, bytesRead);
+          const windowBuf = tailBuf.length > 0 ? Buffer.concat([tailBuf, curSlice]) : curSlice;
+          const content = windowBuf.toString("utf8");
           for (const { name, re } of SECRET_CHECK_PATTERNS) {
+            if (foundNames.has(name)) continue;
             const rx = new RegExp(re.source, re.flags.replace("g", ""));
-            if (rx.test(content)) hits.push(`attach_secret:${name}`);
+            if (rx.test(content)) {
+              foundNames.add(name);
+              hits.push(`attach_secret:${name}`);
+            }
           }
-          if (DOTENV_FILE_RE.test(content)) {
+          if (!foundDotenv && DOTENV_FILE_RE.test(content)) {
+            foundDotenv = true;
             hits.push(`attach_dotenv:${base || "file"}`);
+          }
+          fileOffset += bytesRead;
+          if (fileOffset < st.size) {
+            const keepLen = Math.min(ATTACH_SCAN_OVERLAP_BYTES, windowBuf.length);
+            tailBuf = Buffer.from(windowBuf.subarray(windowBuf.length - keepLen));
           }
         }
       }
@@ -305,9 +418,88 @@ function parseJsonSafe(raw) {
   }
 }
 
+function acquireLedgerLock(recordPath, key, { lockedStatus = "dispatch_locked" } = {}) {
+  const lockPath = `${recordPath}.lock`;
+  const reclaimLockPath = `${recordPath}.reclaim.lock`;
+  const lockToken = randomBytes(12).toString("hex");
+  const now = new Date().toISOString();
+  const lockPayload = JSON.stringify({ pid: process.pid, key, token: lockToken, at: now });
+  const tryAcquireLock = () => {
+    writeFileSync(lockPath, lockPayload, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+  };
+  try {
+    tryAcquireLock();
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      let reclaimed = false;
+      let reclaimHeld = false;
+      try {
+        // Serialize stale-lock inspection + replacement under an exclusive reclaim lock so
+        // concurrent callers inspecting the same dead lock can NEVER displace a live winner.
+        writeFileSync(reclaimLockPath, JSON.stringify({ pid: process.pid, key, token: lockToken, at: now }), {
+          encoding: "utf8",
+          flag: "wx",
+        });
+        reclaimHeld = true;
+        try {
+          const existingLock = JSON.parse(readFileSync(lockPath, "utf8"));
+          const ownerPid = Number(existingLock?.pid);
+          if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid)) {
+            try {
+              unlinkSync(lockPath);
+            } catch {}
+            tryAcquireLock();
+            reclaimed = true;
+          }
+        } catch {}
+      } catch (reclaimErr) {
+        if (reclaimErr?.code === "EEXIST") {
+          try {
+            const existingReclaim = JSON.parse(readFileSync(reclaimLockPath, "utf8"));
+            const rPid = Number(existingReclaim?.pid);
+            if (Number.isInteger(rPid) && rPid > 0 && rPid !== process.pid && !isPidAlive(rPid)) {
+              try {
+                unlinkSync(reclaimLockPath);
+              } catch {}
+            }
+          } catch {}
+        }
+      } finally {
+        if (reclaimHeld) {
+          try {
+            const cur = JSON.parse(readFileSync(reclaimLockPath, "utf8"));
+            if (cur?.token === lockToken) unlinkSync(reclaimLockPath);
+          } catch {}
+        }
+      }
+      if (!reclaimed) {
+        throw makeAlreadyAttemptedError(key, recordPath, { key, status: lockedStatus });
+      }
+    } else {
+      throw err;
+    }
+  }
+  let lockHeld = true;
+  const release = () => {
+    if (!lockHeld) return;
+    lockHeld = false;
+    try {
+      const cur = JSON.parse(readFileSync(lockPath, "utf8"));
+      if (cur?.token === lockToken) {
+        unlinkSync(lockPath);
+      }
+    } catch {}
+  };
+  return { lockPath, lockToken, release };
+}
+
 /**
  * Atomically claim a single-attempt idempotency record (`reserved`) on disk BEFORE spawning a billed cloud turn.
- * Throws `CLOUD_SPAWN_ALREADY_ATTEMPTED` on duplicate claim unless `forceRetry: true`.
+ * Always serializes through `${recordPath}.lock` (both initial and `forceRetry: true`) so concurrent retries
+ * can never race an in-flight initial dispatch. Throws `CLOUD_SPAWN_ALREADY_ATTEMPTED` on duplicate claim unless `forceRetry: true`.
  */
 export function claimSingleAttemptKey(
   missionSlug,
@@ -325,109 +517,36 @@ export function claimSingleAttemptKey(
   const key = `${missionSlug}:${laneId}:${provider}`;
   const now = new Date().toISOString();
 
+  const lock = acquireLedgerLock(recordPath, key, {
+    lockedStatus: forceRetry ? "force_retry_locked" : "dispatch_locked",
+  });
   let record;
-  let release = () => {};
-  if (!forceRetry) {
-    record = {
-      key,
-      missionSlug: String(missionSlug),
-      laneId: String(laneId),
-      provider: String(provider),
-      status: "reserved",
-      retryCount: 0,
-      forcedRetry: false,
-      createdAt: now,
-      updatedAt: now,
-      ...metadata,
-    };
-    try {
-      writeFileSync(recordPath, JSON.stringify(record, null, 2), {
-        encoding: "utf8",
-        flag: "wx",
-      });
-    } catch (err) {
-      if (err?.code === "EEXIST") {
-        throw makeAlreadyAttemptedError(key, recordPath);
-      }
-      throw err;
-    }
-  } else {
-    const lockPath = `${recordPath}.lock`;
-    const reclaimLockPath = `${recordPath}.reclaim.lock`;
-    const lockToken = randomBytes(12).toString("hex");
-    const lockPayload = JSON.stringify({ pid: process.pid, key, token: lockToken, at: now });
-    const tryAcquireLock = () => {
-      writeFileSync(lockPath, lockPayload, {
-        encoding: "utf8",
-        flag: "wx",
-      });
-    };
-    try {
-      tryAcquireLock();
-    } catch (err) {
-      if (err?.code === "EEXIST") {
-        let reclaimed = false;
-        let reclaimHeld = false;
-        try {
-          // Serialize stale-lock inspection + replacement under an exclusive reclaim lock so
-          // concurrent retries inspecting the same dead lock can NEVER displace a live winner.
-          writeFileSync(reclaimLockPath, JSON.stringify({ pid: process.pid, key, token: lockToken, at: now }), {
-            encoding: "utf8",
-            flag: "wx",
-          });
-          reclaimHeld = true;
-          try {
-            const existingLock = JSON.parse(readFileSync(lockPath, "utf8"));
-            const ownerPid = Number(existingLock?.pid);
-            if (Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !isPidAlive(ownerPid)) {
-              try {
-                unlinkSync(lockPath);
-              } catch {}
-              tryAcquireLock();
-              reclaimed = true;
-            }
-          } catch {}
-        } catch (reclaimErr) {
-          // If a previous reclaim crashed and left a dead-PID reclaim lock, reap only if owner is dead
-          // without touching lockPath directly (next retry will acquire cleanly).
-          if (reclaimErr?.code === "EEXIST") {
-            try {
-              const existingReclaim = JSON.parse(readFileSync(reclaimLockPath, "utf8"));
-              const rPid = Number(existingReclaim?.pid);
-              if (Number.isInteger(rPid) && rPid > 0 && rPid !== process.pid && !isPidAlive(rPid)) {
-                try {
-                  unlinkSync(reclaimLockPath);
-                } catch {}
-              }
-            } catch {}
-          }
-        } finally {
-          if (reclaimHeld) {
-            try {
-              const cur = JSON.parse(readFileSync(reclaimLockPath, "utf8"));
-              if (cur?.token === lockToken) unlinkSync(reclaimLockPath);
-            } catch {}
-          }
+  try {
+    if (!forceRetry) {
+      record = {
+        key,
+        missionSlug: String(missionSlug),
+        laneId: String(laneId),
+        provider: String(provider),
+        status: "reserved",
+        retryCount: 0,
+        forcedRetry: false,
+        createdAt: now,
+        updatedAt: now,
+        ...metadata,
+      };
+      try {
+        writeFileSync(recordPath, JSON.stringify(record, null, 2), {
+          encoding: "utf8",
+          flag: "wx",
+        });
+      } catch (err) {
+        if (err?.code === "EEXIST") {
+          throw makeAlreadyAttemptedError(key, recordPath);
         }
-        if (!reclaimed) {
-          throw makeAlreadyAttemptedError(key, recordPath, { key, status: "force_retry_locked" });
-        }
-      } else {
         throw err;
       }
-    }
-    let lockHeld = true;
-    release = () => {
-      if (!lockHeld) return;
-      lockHeld = false;
-      try {
-        const cur = JSON.parse(readFileSync(lockPath, "utf8"));
-        if (cur?.token === lockToken) {
-          unlinkSync(lockPath);
-        }
-      } catch {}
-    };
-    try {
+    } else {
       let previous = null;
       if (existsSync(recordPath)) {
         try {
@@ -449,13 +568,13 @@ export function claimSingleAttemptKey(
         ...metadata,
       };
       writeJsonAtomic(recordPath, record);
-    } catch (err) {
-      release();
-      throw err;
     }
-    if (!holdLock) {
-      release();
-    }
+  } catch (err) {
+    lock.release();
+    throw err;
+  }
+  if (!holdLock) {
+    lock.release();
   }
 
   const update = (patch = {}) => {
@@ -479,7 +598,7 @@ export function claimSingleAttemptKey(
     recordPath,
     record,
     update,
-    release,
+    release: lock.release,
   };
 }
 
@@ -555,12 +674,14 @@ export function dispatchCloudWorker(
     throw new Error(`dispatchCloudWorker requires a non-empty prompt for lane "${laneId}".`);
   }
 
+  const rawRepoTarget = repo || tryGitRemoteUrl(mission?.repoRoot) || mission?.repoRoot || "local-repo";
   const textHits = scanForSecrets(`${basePrompt}\n${rawCommand || ""}`, []);
   const attachHits = scanForSecrets("", attachFiles);
-  const secretHits = Array.from(new Set([...textHits, ...attachHits]));
+  const repoHits = detectRepoUrlCredentials(rawRepoTarget);
+  const secretHits = Array.from(new Set([...textHits, ...attachHits, ...repoHits]));
   if (secretHits.length > 0 && !allowRedact) {
     const err = new Error(
-      `CLOUD_SECRET_REDACTION_BLOCKED: refusing to forward secret/dotenv material (${secretHits.join(", ")}) to cloud provider "${provider}".`,
+      `CLOUD_SECRET_REDACTION_BLOCKED: refusing to forward secret/dotenv/credential material (${secretHits.join(", ")}) to cloud provider "${provider}".`,
     );
     err.code = "CLOUD_SECRET_REDACTION_BLOCKED";
     err.hits = secretHits;
@@ -583,6 +704,19 @@ export function dispatchCloudWorker(
     throw err;
   }
 
+  const repoTarget = allowRedact ? stripRepoUrlCredentials(rawRepoTarget) : rawRepoTarget;
+  if (allowRedact) {
+    const remainingRepoHits = detectRepoUrlCredentials(repoTarget);
+    if (remainingRepoHits.length > 0) {
+      const err = new Error(
+        `CLOUD_SECRET_REDACTION_BLOCKED: repository target still contains unredacted secret material (${remainingRepoHits.join(", ")}) after stripping URL credentials.`,
+      );
+      err.code = "CLOUD_SECRET_REDACTION_BLOCKED";
+      err.hits = remainingRepoHits;
+      throw err;
+    }
+  }
+
   const safePrompt = allowRedact ? redactSecrets(basePrompt) : basePrompt;
   const safeCommand = rawCommand !== undefined ? (allowRedact ? redactSecrets(rawCommand) : rawCommand) : undefined;
   const ownershipText = lane?.ownedGlobs?.length
@@ -600,7 +734,6 @@ export function dispatchCloudWorker(
 
   const resolvedModel = model || lane?.worker?.model || (provider === "claude-cloud" ? "claude-opus-5-5" : undefined);
   const resolvedCap = provider === "claude-cloud" ? resolveClaudeCap(resolvedModel, cap) : null;
-  const repoTarget = repo || tryGitRemoteUrl(mission?.repoRoot) || mission?.repoRoot || "local-repo";
   const claudeScript = scriptPath || defaultClaudeCloudScript();
   const useClaudeScript = provider === "claude-cloud" && (Boolean(scriptPath) || existsSync(claudeScript));
 
@@ -715,43 +848,117 @@ export function dispatchCloudWorker(
     }
   }
 
-  // Atomically lock both missionKey and distinct mission.slug in canonical sorted order.
-  // When forceRetry is true, hold ${recordPath}.lock across provider spawn to block concurrent double-spawns.
-  const acquiredClaims = [];
+  // Two-phase atomic ledger locking across missionKey and distinct mission.slug in canonical sorted order.
+  // Phase 1 acquires ALL `.lock` files BEFORE touching any ledger JSON (for BOTH initial dispatches and forceRetry)
+  // so partial lock failure NEVER corrupts dual-key ledger files and concurrent forceRetry NEVER races an initial dispatch.
+  mkdirSync(resolvedLedgerDir, { recursive: true });
+  const acquiredLocks = [];
   const releaseAllClaimLocks = () => {
-    for (const ac of acquiredClaims) {
+    for (let i = acquiredLocks.length - 1; i >= 0; i--) {
       try {
-        ac.claim.release?.();
+        acquiredLocks[i].lock.release();
       } catch {}
     }
   };
   try {
     for (const entry of canonicalKeys) {
-      const c = claimSingleAttemptKey(entry.missionKeyPart, laneId, provider, resolvedLedgerDir, {
-        forceRetry,
-        holdLock: forceRetry,
-        metadata: {
-          missionSlug: slug,
-          canonicalMissionKey: String(missionKey),
-          ...(entry.isPrimary ? {} : { aliasOf: String(missionKey) }),
-          outputBranch: targetOutputBranch,
-          baseBranch,
-          model: resolvedModel || null,
-          account: account || null,
-          cap: resolvedCap,
-        },
+      const entryKey = `${entry.missionKeyPart}:${laneId}:${provider}`;
+      const lock = acquireLedgerLock(entry.recordPath, entryKey, {
+        lockedStatus: forceRetry ? "force_retry_locked" : "dispatch_locked",
       });
-      acquiredClaims.push({ ...entry, claim: c });
+      acquiredLocks.push({ ...entry, key: entryKey, lock });
     }
   } catch (err) {
     releaseAllClaimLocks();
+    throw err;
+  }
+
+  // Phase 2 validates non-existence (when !forceRetry) and writes `reserved` records across all locked keys atomically.
+  const acquiredClaims = [];
+  const rollbackBackups = [];
+  try {
     if (!forceRetry) {
-      for (const ac of acquiredClaims) {
-        try {
-          unlinkSync(ac.claim.recordPath);
-        } catch {}
+      for (const item of acquiredLocks) {
+        if (existsSync(item.recordPath)) {
+          throw makeAlreadyAttemptedError(item.key, item.recordPath);
+        }
       }
     }
+    const now = new Date().toISOString();
+    for (const item of acquiredLocks) {
+      const prevRaw = existsSync(item.recordPath) ? readFileSync(item.recordPath, "utf8") : null;
+      rollbackBackups.push({ recordPath: item.recordPath, prevRaw });
+      let previous = null;
+      if (prevRaw !== null) {
+        try {
+          previous = JSON.parse(prevRaw);
+        } catch {
+          previous = { key: item.key, status: "unknown" };
+        }
+      }
+      const record = {
+        key: item.key,
+        missionSlug: slug,
+        laneId: String(laneId),
+        provider: String(provider),
+        status: "reserved",
+        retryCount: forceRetry && previous ? Number(previous.retryCount || 0) + 1 : 0,
+        forcedRetry: Boolean(forceRetry && previous),
+        createdAt: previous?.createdAt || now,
+        updatedAt: now,
+        canonicalMissionKey: String(missionKey),
+        ...(item.isPrimary ? {} : { aliasOf: String(missionKey) }),
+        outputBranch: targetOutputBranch,
+        baseBranch,
+        model: resolvedModel || null,
+        account: account || null,
+        cap: resolvedCap,
+      };
+      if (!forceRetry) {
+        writeFileSync(item.recordPath, JSON.stringify(record, null, 2), { encoding: "utf8", flag: "wx" });
+      } else {
+        writeJsonAtomic(item.recordPath, record);
+      }
+      const update = (patch = {}) => {
+        const next = {
+          ...record,
+          ...patch,
+          key: item.key,
+          updatedAt: new Date().toISOString(),
+        };
+        writeJsonAtomic(item.recordPath, next);
+        Object.assign(record, next);
+        return next;
+      };
+      acquiredClaims.push({
+        ...item,
+        claim: {
+          ok: true,
+          claimed: true,
+          key: item.key,
+          attemptKey: item.key,
+          status: record.status,
+          recordPath: item.recordPath,
+          record,
+          update,
+          release: item.lock.release,
+        },
+      });
+    }
+  } catch (err) {
+    for (let i = rollbackBackups.length - 1; i >= 0; i--) {
+      const b = rollbackBackups[i];
+      try {
+        if (b.prevRaw === null) {
+          if (existsSync(b.recordPath)) unlinkSync(b.recordPath);
+        } else {
+          const tmpRb = `${b.recordPath}.rb-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+          writeFileSync(tmpRb, b.prevRaw, { encoding: "utf8", flag: "wx" });
+          renameSync(tmpRb, b.recordPath);
+        }
+      } catch {}
+    }
+    releaseAllClaimLocks();
     throw err;
   }
 
@@ -1779,6 +1986,13 @@ export function ingestCloudArtifact(
         );
       }
 
+      if (store?.invalidateLaneVerification && mission) {
+        store.invalidateLaneVerification(mission.id, laneId, {
+          reason: "cloud_patch_ingested",
+          headSha: laneHead,
+        });
+      }
+
       if (store?.recordEvent && mission) {
         store.recordEvent(
           mission.id,
@@ -1791,7 +2005,7 @@ export function ingestCloudArtifact(
             sha256: actualSha256,
             touchedFiles,
             worktreePath: targetDir,
-            status: lane?.status || "active",
+            status: "active",
           },
           {
             laneId,
@@ -1924,6 +2138,16 @@ export function ingestCloudArtifact(
       );
     }
 
+    const postMergeHeadRes = exec("git", ["-C", targetDir, "rev-parse", "HEAD"], gitOpts);
+    const postMergeHead = (postMergeHeadRes?.status ?? 1) === 0 ? String(postMergeHeadRes.stdout || "").trim() : laneHead;
+
+    if (store?.invalidateLaneVerification && mission) {
+      store.invalidateLaneVerification(mission.id, laneId, {
+        reason: "cloud_branch_ingested",
+        headSha: postMergeHead,
+      });
+    }
+
     if (store?.recordEvent && mission) {
       store.recordEvent(
         mission.id,
@@ -1935,7 +2159,7 @@ export function ingestCloudArtifact(
           branchRef: cleanRef,
           touchedFiles,
           worktreePath: targetDir,
-          status: lane?.status || "active",
+          status: "active",
         },
         {
           laneId,

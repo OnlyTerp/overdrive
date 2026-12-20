@@ -49,8 +49,14 @@ const bool = { type: "boolean" };
 
 function parseStrictBool(v, fallback = false) {
   if (v === undefined) return fallback;
-  if (v === true || v === "true" || v === 1 || v === "1") return true;
-  if (v === false || v === "false" || v === 0 || v === "0" || v === "" || v === null) return false;
+  if (typeof v === "boolean") return v;
+  if (typeof v === "number") return v !== 0;
+  if (typeof v === "string") {
+    const norm = v.trim().toLowerCase();
+    if (norm === "true" || norm === "1" || norm === "yes" || norm === "on") return true;
+    if (norm === "false" || norm === "0" || norm === "no" || norm === "off" || norm === "") return false;
+  }
+  if (v === null) return false;
   return Boolean(v);
 }
 
@@ -509,8 +515,9 @@ export function createToolHandler(store, { fleetOverride } = {}) {
         const fleet = fleetOverride || detectFleet();
         const missions = store.listMissions();
         const mission = args.missionId ? store.requireMission(args.missionId) : null;
-        const adhd = args.includeAdhdSessions ? listAdhdSessions() : undefined;
-        const adhdDetail = mission?.adhdSessionId && args.includeAdhdSessions ? readAdhdSessionDetail(mission.adhdSessionId) : undefined;
+        const includeAdhd = parseStrictBool(args.includeAdhdSessions, false);
+        const adhd = includeAdhd ? listAdhdSessions() : undefined;
+        const adhdDetail = mission?.adhdSessionId && includeAdhd ? readAdhdSessionDetail(mission.adhdSessionId) : undefined;
         const rsi = getRsiSummary(store);
         const rsiOverview = parseStrictBool(args.includeRsi, false) ? getRsiOverview(store, { repoRoot: REPO_ROOT }) : undefined;
         const routingWarnings = Array.from(
@@ -548,9 +555,11 @@ export function createToolHandler(store, { fleetOverride } = {}) {
         });
       }
       case "overdrive_freeze": {
-        let mission = store.freezeContracts(args.missionId, { allowDirtyContracts: Boolean(args.allowDirtyContracts) });
+        let mission = store.freezeContracts(args.missionId, {
+          allowDirtyContracts: parseStrictBool(args.allowDirtyContracts, false),
+        });
         let briefs = {};
-        if (args.provisionWorktrees !== false) {
+        if (parseStrictBool(args.provisionWorktrees, true)) {
           const prov = provisionWorktrees(store, args.missionId);
           mission = prov.mission;
           briefs = prov.briefs;
@@ -558,15 +567,15 @@ export function createToolHandler(store, { fleetOverride } = {}) {
         return { mission, briefs };
       }
       case "overdrive_verify":
-        return auditAndVerifyLane(store, args.missionId, args.laneId, {
-          runCmd: args.runCmd !== false,
+        return await auditAndVerifyLane(store, args.missionId, args.laneId, {
+          runCmd: parseStrictBool(args.runCmd, true),
           timeoutMs: args.timeoutMs,
-          useAipc: Boolean(args.useAipc),
+          useAipc: parseStrictBool(args.useAipc, false),
         });
       case "overdrive_gate": {
-        const cleanupRequested = Boolean(args.cleanupWorktrees);
+        const cleanupRequested = parseStrictBool(args.cleanupWorktrees, false);
         if (args.gateId) {
-          return runMissionGate(store, args.missionId, args.gateId, {
+          return await runMissionGate(store, args.missionId, args.gateId, {
             timeoutMs: args.timeoutMs,
             cleanupAfterPass: cleanupRequested,
           });
@@ -575,7 +584,7 @@ export function createToolHandler(store, { fleetOverride } = {}) {
         const results = [];
         let latest = m;
         for (const g of m.gates) {
-          const r = runMissionGate(store, args.missionId, g.id, {
+          const r = await runMissionGate(store, args.missionId, g.id, {
             timeoutMs: args.timeoutMs,
             cleanupAfterPass: false,
           });
@@ -640,7 +649,7 @@ export function createToolHandler(store, { fleetOverride } = {}) {
           remote: args.remote,
         });
         if (ingested?.ok !== false && parseStrictBool(args.runVerify, true)) {
-          const verifyOut = auditAndVerifyLane(store, args.missionId, args.laneId, {
+          const verifyOut = await auditAndVerifyLane(store, args.missionId, args.laneId, {
             runCmd: args.runCmd !== undefined ? parseStrictBool(args.runCmd, true) : true,
             ...(Number.isFinite(args.timeoutMs) ? { timeoutMs: args.timeoutMs } : {}),
           });
@@ -851,28 +860,69 @@ export async function handleJsonRpc(msg, callTool) {
   }
 }
 
-export function runStdioMcp(dataDir) {
+export function runStdioMcp(dataDir, { input = process.stdin, output = process.stdout, fleetOverride = undefined } = {}) {
   const store = new OverdriveStore(dataDir);
-  const callTool = createToolHandler(store);
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("line", async (line) => {
+  const callTool = createToolHandler(store, { fleetOverride });
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+  const inFlight = new Set();
+  let stdinClosed = false;
+  let storeClosed = false;
+  let resolveDone;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const writeLine = (obj) => {
+    try {
+      output.write(JSON.stringify(obj) + "\n");
+    } catch {}
+  };
+
+  const maybeCloseStore = () => {
+    if (stdinClosed && inFlight.size === 0 && !storeClosed) {
+      storeClosed = true;
+      try {
+        store.close();
+      } catch {}
+      resolveDone();
+    }
+  };
+
+  rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let msg;
     try {
       msg = JSON.parse(trimmed);
     } catch {
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }) + "\n");
+      writeLine({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       return;
     }
-    const reply = await handleJsonRpc(msg, callTool);
-    if (reply) process.stdout.write(JSON.stringify(reply) + "\n");
+    const task = Promise.resolve()
+      .then(() => handleJsonRpc(msg, callTool))
+      .then(
+        (reply) => {
+          if (reply) writeLine(reply);
+        },
+        (e) => {
+          if (msg && msg.id !== undefined) {
+            writeLine({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: String(e?.message || e) } });
+          }
+        },
+      )
+      .finally(() => {
+        inFlight.delete(task);
+        maybeCloseStore();
+      });
+    inFlight.add(task);
   });
+
   rl.on("close", () => {
-    try {
-      store.close();
-    } catch {}
+    stdinClosed = true;
+    maybeCloseStore();
   });
+
+  return { done, store };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

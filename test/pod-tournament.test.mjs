@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
@@ -18,6 +18,8 @@ import {
   compactPass1Outputs,
   FAILED_STATES,
   getPodTournamentStatus,
+  isAdhdMissingWorkspaceError,
+  isAdhdRequestIdConflictError,
   runPodTournament,
   SEED_CONTEXT_MAX_BYTES,
   TERMINAL_STATES,
@@ -110,7 +112,7 @@ function createMockAdhdFixture(dir, sessionId, researchMarkdown, revisionMarkdow
   return { dbPath, docPath };
 }
 
-const ALLOWED_START_KEYS = new Set(["requestId", "goal", "goalFile", "context", "contextFile", "configuration"]);
+const ALLOWED_START_KEYS = new Set(["requestId", "goal", "context", "configuration"]);
 const ALLOWED_SELECTION_KEYS = new Set(["backend", "modelId", "speedId", "reasoning"]);
 
 function validateStrictAdhdStartPayload(body) {
@@ -118,6 +120,9 @@ function validateStrictAdhdStartPayload(body) {
     return "Body must be a JSON object.";
   }
   for (const key of Object.keys(body)) {
+    if (key === "contextFile" || key === "goalFile") {
+      return `${key} is rejected over HTTP; pass inline context/goal instead.`;
+    }
     if (!ALLOWED_START_KEYS.has(key)) {
       return `Unexpected non-schema key "${key}" on POST /api/runtime/start.`;
     }
@@ -125,18 +130,11 @@ function validateStrictAdhdStartPayload(body) {
   if (typeof body.requestId !== "string" || !body.requestId.trim()) {
     return "requestId is required.";
   }
-  if ((typeof body.goal !== "string" || !body.goal.trim()) && !body.goalFile) {
-    return "goal or goalFile is required.";
+  if (typeof body.goal !== "string" || !body.goal.trim()) {
+    return "goal is required.";
   }
-  const hasContext = body.context !== undefined && body.context !== null;
-  const hasContextFile = body.contextFile !== undefined && body.contextFile !== null;
-  if (hasContext && hasContextFile) {
-    return "Conflicting seed fields: pass context or contextFile, never both.";
-  }
-  if (hasContextFile) {
-    if (typeof body.contextFile !== "string" || !path.isAbsolute(body.contextFile)) {
-      return `contextFile must be an absolute path; got "${String(body.contextFile)}".`;
-    }
+  if (body.context !== undefined && body.context !== null && typeof body.context !== "string") {
+    return "context must be a string.";
   }
   const cfg = body.configuration;
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
@@ -447,8 +445,9 @@ describe("Overdrive Pod-Tournament runner & fail-closed topology extractor (9fc1
     assert.equal(strictAdhd.startedPayloads[0].requestId, `${runJson.tournament.id}:pod-1`);
     assert.equal(strictAdhd.startedPayloads[1].requestId, `${runJson.tournament.id}:pod-2`);
     assert.equal(strictAdhd.startedPayloads[2].requestId, `${runJson.tournament.id}:apex`);
-    assert.equal(strictAdhd.startedPayloads[2].body.context, undefined, "Pass 2 must NOT send inline context alongside contextFile");
-    assert.equal(path.isAbsolute(strictAdhd.startedPayloads[2].body.contextFile), true);
+    assert.equal(typeof strictAdhd.startedPayloads[2].body.context, "string", "Pass 2 must send inline context over HTTP");
+    assert.equal(strictAdhd.startedPayloads[2].body.contextFile, undefined, "Pass 2 must NEVER send contextFile over HTTP");
+    assert.equal(existsSync(runJson.tournament.mergedSeedPath), true, "Pass 2 still persists local mergedSeedPath audit file");
     assert.match(strictAdhd.startedPayloads[0].seedText, /Focus Lens:/);
     assert.match(strictAdhd.startedPayloads[2].seedText, /Pass 2 Apex Judge Role Guidance/);
 
@@ -595,17 +594,17 @@ describe("Overdrive Pod-Tournament runner & fail-closed topology extractor (9fc1
       }),
     });
     assert.equal(bothCtxRes.status, 400);
-    const relPathRes = await fetch(`${strictAdhd.origin}/api/runtime/start`, {
+    const fileOnlyRes = await fetch(`${strictAdhd.origin}/api/runtime/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         requestId: "neg:2",
-        goal: "relative",
-        contextFile: "pod-1/research.md",
+        goal: "file-rejected",
+        contextFile: path.resolve(TEST_SCRATCH_BASE, "seed.md"),
         configuration: { thinkers: [{ backend: "codex", modelId: "gpt-6-astra" }] },
       }),
     });
-    assert.equal(relPathRes.status, 400);
+    assert.equal(fileOnlyRes.status, 400);
 
     // Premature "ready" state never completes early (times out cleanly rather than treating ready as done)
     const store = new OverdriveStore(makeTempDir("pod-neg-states"));
@@ -911,5 +910,209 @@ describe("Wave 3 P0/P1 Hardening: tournamentId traversal, resume deadlocks & top
       assert.equal(res.ok, false, `malformed gate ratchet ${JSON.stringify(badGateRatchet)} must fail closed`);
       assert.ok(res.errors.some((e) => /ratchet/i.test(e)));
     }
+  });
+
+  it("ed6cc9bc: Pass 2 sends inline context over HTTP, recovers from live ADHD HTTP 400 requestId conflict & missing workspace, and does not misclassify HTTP 400 validation errors", async () => {
+    // 1. Direct classifier precision checks (positive + negative controls)
+    assert.equal(isAdhdRequestIdConflictError({ adhdStatus: 409, message: "conflict" }), true);
+    assert.equal(
+      isAdhdRequestIdConflictError({
+        adhdStatus: 400,
+        adhdBody: { error: "requestId already exists with a different payload" },
+        message: "ADHD HTTP 400: requestId already exists with a different payload",
+      }),
+      true,
+    );
+    assert.equal(
+      isAdhdRequestIdConflictError({
+        adhdStatus: 400,
+        adhdBody: { error: "requestId is required." },
+        message: "ADHD HTTP 400: requestId is required.",
+      }),
+      false,
+      "validation error 'requestId is required' must NOT be treated as a requestId conflict",
+    );
+    assert.equal(
+      isAdhdRequestIdConflictError({
+        adhdStatus: 400,
+        adhdBody: { error: "Choose 1-4 thinkers." },
+        message: "ADHD HTTP 400: Choose 1-4 thinkers.",
+      }),
+      false,
+    );
+
+    assert.equal(isAdhdMissingWorkspaceError({ adhdStatus: 404, message: "not found" }), true);
+    assert.equal(
+      isAdhdMissingWorkspaceError({
+        adhdStatus: 400,
+        adhdBody: { error: "Unknown workspace session adhd-sess-old" },
+        message: "ADHD HTTP 400: Unknown workspace session adhd-sess-old",
+      }),
+      true,
+    );
+    assert.equal(
+      isAdhdMissingWorkspaceError({
+        adhdStatus: 400,
+        adhdBody: { error: "Workspace not found" },
+        message: "ADHD HTTP 400: Workspace not found",
+      }),
+      true,
+    );
+    assert.equal(
+      isAdhdMissingWorkspaceError({
+        adhdStatus: 400,
+        adhdBody: { error: "Missing sessionId" },
+        message: "ADHD HTTP 400: Missing sessionId",
+      }),
+      false,
+      "validation error 'Missing sessionId' must NOT be treated as a missing workspace",
+    );
+
+    // 2. End-to-end hardened ADHD HTTP 400 mock server:
+    //    - Rejects ANY contextFile / goalFile with HTTP 400
+    //    - Returns HTTP 400 (NOT 409!) on reused requestId conflict for pod-1 and apex
+    //    - Returns HTTP 400 "Workspace not found" (NOT 404!) when a previously stored session disappears before resume
+    const requestIdsSeen = [];
+    const sessions = new Map();
+    const dropSessionIds = new Set();
+    let seq = 0;
+
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url || "/", `http://${req.headers.host}`);
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const send = (status, payload) => {
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (url.pathname === "/api/runtime/start") {
+        if ("contextFile" in body || "goalFile" in body) {
+          return send(400, { error: "contextFile and goalFile are forbidden over HTTP; use inline context." });
+        }
+        requestIdsSeen.push(body.requestId);
+        // Simulate live ADHD returning HTTP 400 on reused requestId mismatch (never 409)
+        if (body.requestId === "w5-400-rec:pod-1" || body.requestId === "w5-400-rec:apex") {
+          return send(400, { error: `requestId "${body.requestId}" already exists with mismatched parameters` });
+        }
+        seq += 1;
+        const sid = `w5-sess-${seq}`;
+        const isApex = body.requestId.includes(":apex");
+        if (isApex) {
+          assert.equal(typeof body.context, "string");
+          assert.ok(Buffer.byteLength(body.context, "utf8") <= SEED_CONTEXT_MAX_BYTES);
+          assert.equal(body.contextFile, undefined);
+        }
+        sessions.set(sid, {
+          sid,
+          state: "completed",
+          markdown: isApex
+            ? `# Apex\n\`\`\`json\n${JSON.stringify(VALID_APEX_TOPOLOGY)}\n\`\`\``
+            : `# Pass 1 ${body.requestId}\n## Final Synthesis\nPod output.\n`,
+        });
+        return send(200, { ok: true, sessionId: sid, run: { sessionId: sid, state: "ready" } });
+      }
+
+      if (url.pathname === "/api/tools") {
+        const sid = body.arguments?.sessionId;
+        if (dropSessionIds.has(sid) || !sessions.has(sid)) {
+          return send(400, { error: `Workspace "${sid}" not found` });
+        }
+        return send(200, { sessionId: sid, run: { sessionId: sid, state: sessions.get(sid).state } });
+      }
+
+      if (url.pathname === "/api/runtime/document") {
+        const sid = body.sessionId;
+        if (dropSessionIds.has(sid) || !sessions.has(sid)) {
+          return send(400, { error: `Unknown session "${sid}"` });
+        }
+        return send(200, { sessionId: sid, markdown: sessions.get(sid).markdown });
+      }
+      return send(404, { error: "not found" });
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    cleanupFns.push(
+      () =>
+        new Promise((resolve) => {
+          server.close(resolve);
+          server.closeAllConnections?.();
+        }),
+    );
+
+    const store = new OverdriveStore(makeTempDir("pod-w5-400"));
+    cleanupFns.push(() => store.close());
+
+    // First full run recovers from HTTP 400 requestId conflicts on BOTH pod-1 and apex, and sends inline context on Pass 2!
+    const run1 = await runPodTournament(store, {
+      tournamentId: "w5-400-rec",
+      adhdOrigin: origin,
+      goal: "Wave 5 HTTP 400 recovery & inline Pass 2 seed",
+      totalThinkers: 8,
+      pollIntervalMs: 10,
+    });
+    assert.equal(run1.ok, true);
+    assert.ok(requestIdsSeen.includes("w5-400-rec:pod-1:attempt-2"));
+    assert.ok(requestIdsSeen.includes("w5-400-rec:apex:attempt-2"));
+    assert.equal(existsSync(run1.tournament.mergedSeedPath), true);
+
+    // Simulate ADHD database reset (old Pass 1 & Pass 2 sessionIds now return HTTP 400 "Workspace not found")
+    // and mark tournament in-progress to verify crash-resume recovery against HTTP 400 missing workspace!
+    const saved = store.getPodTournament("w5-400-rec");
+    dropSessionIds.add(saved.pass1Sessions[0].sessionId);
+    dropSessionIds.add(saved.pass2SessionId);
+    store.upsertPodTournament({
+      ...saved,
+      status: "pass2_running",
+      pass1Sessions: saved.pass1Sessions.map((s, idx) => (idx === 0 ? { ...s, status: "running" } : s)),
+      pass2SessionId: saved.pass2SessionId,
+      pass2Meta: { status: "running" },
+      topology: null,
+      error: null,
+    });
+
+    const run2 = await runPodTournament(store, {
+      tournamentId: "w5-400-rec",
+      adhdOrigin: origin,
+      pollIntervalMs: 10,
+    });
+    assert.equal(run2.ok, true);
+    assert.equal(run2.tournament.status, "completed");
+    assert.notEqual(run2.tournament.pass2SessionId, saved.pass2SessionId);
+
+    // 3. Negative control: HTTP 400 validation error MUST fail immediately without blind requestId retries!
+    const valRequests = [];
+    const valServer = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      valRequests.push(body.requestId);
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "Choose 1-4 thinkers." }));
+    });
+    await new Promise((resolve) => valServer.listen(0, "127.0.0.1", resolve));
+    const valOrigin = `http://127.0.0.1:${valServer.address().port}`;
+    cleanupFns.push(
+      () =>
+        new Promise((resolve) => {
+          valServer.close(resolve);
+          valServer.closeAllConnections?.();
+        }),
+    );
+
+    await assert.rejects(
+      () =>
+        runPodTournament(store, {
+          tournamentId: "w5-400-val-fail",
+          adhdOrigin: valOrigin,
+          goal: "Should not retry validation 400",
+          totalThinkers: 2,
+          pollIntervalMs: 10,
+        }),
+      /Choose 1-4 thinkers/i,
+    );
+    assert.equal(valRequests.length, 1, "HTTP 400 validation error must NEVER trigger requestId conflict retries");
   });
 });
