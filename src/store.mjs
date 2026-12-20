@@ -103,6 +103,7 @@ function inferStageFromType(type) {
   if (type === "lane_provisioned" || type === "state_swarming" || type === "cloud_dispatched" || type === "cloud_ingested") return "swarming";
   if (
     type === "lane_verified" ||
+    type === "lane_verification_invalidated" ||
     type === "gate_finished" ||
     type === "state_verifying" ||
     type === "ratchet_evaluated" ||
@@ -132,6 +133,8 @@ function buildEventSummary(type, role, payload = {}) {
       return `Provisioned lane ${payload.laneId || "?"} (${payload.status || "active"})`;
     case "lane_verified":
       return `Lane ${payload.laneId || "?"} ${payload.status || (payload.scopeOk ? "verified" : "failed")}${payload.violation ? `: ${payload.violation}` : ""}`;
+    case "lane_verification_invalidated":
+      return `Invalidated verification for lane ${payload.laneId || "?"}${payload.reason ? `: ${payload.reason}` : ""}`;
     case "gate_finished":
       return `Gate ${payload.gateId || "?"} ${payload.status || "finished"} (exit ${payload.exitCode ?? "?"})`;
     case "worktrees_cleaned":
@@ -219,7 +222,7 @@ function buildDefaultReplay(type, missionId, payload = {}, causes = [], receiptI
   };
 }
 
-function extractPublicLaneConfig(l) {
+function extractPublicLaneConfig(l, { hasBackingHoldout = false } = {}) {
   if (!l || typeof l !== "object") return null;
   const cfg = {};
   if (Array.isArray(l.ownedRegions) && l.ownedRegions.length > 0) cfg.ownedRegions = l.ownedRegions;
@@ -227,15 +230,26 @@ function extractPublicLaneConfig(l) {
     cfg.ignoreUntrackedGlobs = l.ignoreUntrackedGlobs;
   }
   if (Array.isArray(l.readOnlyMounts) && l.readOnlyMounts.length > 0) cfg.readOnlyMounts = l.readOnlyMounts;
-  if (l.ratchet && typeof l.ratchet === "object") cfg.ratchet = stripPrivateRatchetFields(l.ratchet);
+  if (l.ratchet && typeof l.ratchet === "object") {
+    const pub = stripPrivateRatchetFields(l.ratchet);
+    if (hasBackingHoldout) pub.holdoutConfigured = true;
+    cfg.ratchet = pub;
+  } else if (hasBackingHoldout) {
+    cfg.ratchet = { holdoutConfigured: true };
+  }
   if (l.cloudDispatch && typeof l.cloudDispatch === "object") cfg.cloudDispatch = l.cloudDispatch;
   return Object.keys(cfg).length > 0 ? cfg : null;
 }
 
-function extractPublicGateConfig(g) {
+function extractPublicGateConfig(g, { hasBackingHoldout = false } = {}) {
   if (!g || typeof g !== "object") return null;
-  if (!g.ratchet || typeof g.ratchet !== "object") return null;
-  return { ratchet: stripPrivateRatchetFields(g.ratchet) };
+  if (g.ratchet && typeof g.ratchet === "object") {
+    const pub = stripPrivateRatchetFields(g.ratchet);
+    if (hasBackingHoldout) pub.holdoutConfigured = true;
+    return { ratchet: pub };
+  }
+  if (hasBackingHoldout) return { ratchet: { holdoutConfigured: true } };
+  return null;
 }
 
 function normalizeLaneTelemetry(raw = {}, worker = {}, lastVerify = null, row = {}) {
@@ -803,13 +817,12 @@ export class OverdriveStore extends EventEmitter {
       if (privGate) nextHoldoutMap[`gate:${g.id}`] = privGate;
     }
 
-    // Fail closed if any lane/gate declares a holdout-only public marker (`holdoutConfigured: true`
-    // without public metrics) that has no backing private holdout definition.
+    // Fail closed if any lane/gate declares `holdoutConfigured: true` (whether holdout-only
+    // or combined with public metrics) without a backing private holdout definition on disk.
     const missingBackingHoldouts = [];
     for (const l of resolved.lanes) {
       const r = l.ratchet;
-      const hasPubMetrics = Array.isArray(r?.metrics) && r.metrics.length > 0;
-      if (r?.holdoutConfigured === true && !hasPubMetrics && !Object.hasOwn(nextHoldoutMap, `lane:${l.id}`)) {
+      if (r?.holdoutConfigured === true && !Object.hasOwn(nextHoldoutMap, `lane:${l.id}`)) {
         missingBackingHoldouts.push(
           `MISSING_PRIVATE_HOLDOUT: Lane "${l.id}" declares holdoutConfigured without a matching private holdout.`,
         );
@@ -817,8 +830,7 @@ export class OverdriveStore extends EventEmitter {
     }
     for (const g of check.normalized.gates) {
       const r = g.ratchet;
-      const hasPubMetrics = Array.isArray(r?.metrics) && r.metrics.length > 0;
-      if (r?.holdoutConfigured === true && !hasPubMetrics && !Object.hasOwn(nextHoldoutMap, `gate:${g.id}`)) {
+      if (r?.holdoutConfigured === true && !Object.hasOwn(nextHoldoutMap, `gate:${g.id}`)) {
         missingBackingHoldouts.push(
           `MISSING_PRIVATE_HOLDOUT: Gate "${g.id}" declares holdoutConfigured without a matching private holdout.`,
         );
@@ -844,7 +856,9 @@ export class OverdriveStore extends EventEmitter {
       for (const l of resolved.lanes) {
         const raw = rawById.get(l.id) || {};
         const initialTel = normalizeLaneTelemetry(raw.telemetry || raw, l.worker, null, {});
-        const laneCfg = extractPublicLaneConfig(l);
+        const laneCfg = extractPublicLaneConfig(l, {
+          hasBackingHoldout: Object.hasOwn(nextHoldoutMap, `lane:${l.id}`),
+        });
         lStmt.run(
           m.id,
           l.id,
@@ -866,7 +880,9 @@ export class OverdriveStore extends EventEmitter {
 
       const gStmt = this.db.prepare("INSERT INTO gates(mission_id, id, title, cmd, offload, required, gate_config_json, status, updated_at) VALUES(?,?,?,?,?,?,?, 'pending', ?)");
       for (const g of check.normalized.gates) {
-        const gateCfg = extractPublicGateConfig(g);
+        const gateCfg = extractPublicGateConfig(g, {
+          hasBackingHoldout: Object.hasOwn(nextHoldoutMap, `gate:${g.id}`),
+        });
         gStmt.run(m.id, g.id, g.title, g.cmd, g.offload, g.required ? 1 : 0, gateCfg ? JSON.stringify(gateCfg) : null, now);
       }
 
@@ -906,7 +922,9 @@ export class OverdriveStore extends EventEmitter {
               ),
               lanes: Object.fromEntries(
                 resolved.lanes.map((l) => {
-                  const pubCfg = extractPublicLaneConfig(l);
+                  const pubCfg = extractPublicLaneConfig(l, {
+                    hasBackingHoldout: Object.hasOwn(nextHoldoutMap, `lane:${l.id}`),
+                  });
                   return [
                     l.id,
                     {
@@ -927,7 +945,9 @@ export class OverdriveStore extends EventEmitter {
               ),
               gates: Object.fromEntries(
                 check.normalized.gates.map((g) => {
-                  const pubCfg = extractPublicGateConfig(g);
+                  const pubCfg = extractPublicGateConfig(g, {
+                    hasBackingHoldout: Object.hasOwn(nextHoldoutMap, `gate:${g.id}`),
+                  });
                   return [
                     g.id,
                     {
@@ -1133,6 +1153,66 @@ export class OverdriveStore extends EventEmitter {
         },
       );
     });
+    return this.getMission(m.id);
+  }
+
+  invalidateLaneVerification(missionId, laneId, { reason = "lane_mutated", headSha = undefined } = {}) {
+    const m = this.requireMission(missionId);
+    const lane = m.lanes.find((l) => l.id === laneId);
+    if (!lane) throw notFoundError(`Unknown lane "${laneId}" in mission "${m.id}".`);
+
+    const now = iso();
+    const nextStatus = lane.status === "pending" ? "pending" : "active";
+    const nextHeadSha = headSha !== undefined ? headSha : lane.headSha;
+    const mergedTel = normalizeLaneTelemetry(
+      { ...(lane.telemetry || {}), ...(headSha !== undefined ? { headSha } : {}) },
+      lane.worker,
+      null,
+      { worktree_path: lane.worktreePath, branch_name: lane.branchName, head_sha: nextHeadSha },
+    );
+
+    this.tx(() => {
+      this.db
+        .prepare(
+          "UPDATE lanes SET status=?, scope_ok=NULL, last_verify_json=NULL, last_receipt_id=NULL, head_sha=?, telemetry_json=?, updated_at=? WHERE mission_id=? AND id=?",
+        )
+        .run(nextStatus, mergedTel.headSha, JSON.stringify(mergedTel), now, m.id, laneId);
+
+      this.recordEvent(
+        m.id,
+        "coordinator",
+        "lane_verification_invalidated",
+        { laneId, previousStatus: lane.status, status: nextStatus, reason, headSha: mergedTel.headSha },
+        { laneId },
+      );
+    });
+    return this.getMission(m.id);
+  }
+
+  recordLaneVerifiedCommit(missionId, laneId, { verifiedCommitSha, verifiedCommitStateSha256 } = {}) {
+    const m = this.requireMission(missionId);
+    const lane = m.lanes.find((l) => l.id === laneId);
+    if (!lane) throw notFoundError(`Unknown lane "${laneId}" in mission "${m.id}".`);
+    if (!lane.lastVerify || lane.status !== "verified") return m;
+
+    const now = iso();
+    const updatedLastVerify = {
+      ...lane.lastVerify,
+      headSha: verifiedCommitSha || lane.lastVerify.headSha,
+      verifiedCommitSha: verifiedCommitSha || lane.lastVerify.verifiedCommitSha || null,
+      verifiedCommitStateSha256: verifiedCommitStateSha256 || lane.lastVerify.verifiedCommitStateSha256 || null,
+    };
+    const mergedTel = normalizeLaneTelemetry(
+      { ...(lane.telemetry || {}), headSha: verifiedCommitSha || lane.headSha },
+      lane.worker,
+      updatedLastVerify,
+      { worktree_path: lane.worktreePath, branch_name: lane.branchName, head_sha: verifiedCommitSha || lane.headSha },
+    );
+    this.db
+      .prepare(
+        "UPDATE lanes SET last_verify_json=?, head_sha=?, telemetry_json=?, updated_at=? WHERE mission_id=? AND id=?",
+      )
+      .run(JSON.stringify(updatedLastVerify), mergedTel.headSha, JSON.stringify(mergedTel), now, m.id, laneId);
     return this.getMission(m.id);
   }
 

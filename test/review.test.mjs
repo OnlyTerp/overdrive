@@ -656,4 +656,88 @@ describe("ui DOM components (mock DOM)", () => {
     assert.match(driftText, /ACP session dirs store only cwd/);
     assertNoInlineStyleOrHandlers(container);
   });
+
+  it("b1a31db9: primary composer sends preservePrivateHoldouts: true, preserves gate ratchets & holdout-only lanes, and rejects private holdoutCmd in gate ratchets", async () => {
+    const plannedCalls = [];
+    const { container, comp } = mountComposer({
+      planMission: async (id, body) => {
+        plannedCalls.push({ id, body });
+        return { ok: true, mission: { id, ...body } };
+      },
+    });
+
+    const editMission = {
+      id: "m-holdout-edit",
+      title: "Holdout Mission",
+      goal: "Preserve holdouts & gate ratchets",
+      repoRoot: "/repo",
+      routingMode: "playbook-auto",
+      activeHarness: "antigravity",
+      contracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "ho-only",
+          title: "Holdout Only Lane",
+          brief: "Keep holdout-only marker",
+          ownedGlobs: ["src/core/**"],
+          ownedRegions: [{ path: "src/app.mjs", startAnchor: "// S", endAnchor: "// E", boundaryMode: "exclusive" }],
+          ignoreUntrackedGlobs: ["tmp/**"],
+          verifyCmd: "node -v",
+          ratchet: { holdoutConfigured: true },
+        },
+        {
+          id: "pub-ho",
+          title: "Public + Holdout Lane",
+          brief: "Keep both",
+          ownedGlobs: ["src/ui/**"],
+          verifyCmd: "node -v",
+          ratchet: { metrics: [{ name: "score", baseline: 90, op: ">=", maxRegression: 0 }], holdoutConfigured: true },
+        },
+      ],
+      gates: [
+        {
+          id: "g1",
+          title: "Release Gate",
+          cmd: "npm test",
+          offload: "local",
+          required: true,
+          ratchet: { metrics: [{ name: "gate_score", baseline: 95, op: ">=", maxRegression: 0 }], holdoutConfigured: true },
+        },
+      ],
+    };
+
+    comp.open({ mode: "topology", mission: editMission });
+    assert.equal(comp.validate().ok, true, (comp.validate().errors || []).join("; "));
+
+    // 1. Saving a holdout-only lane untouched MUST succeed and send preservePrivateHoldouts: true + gate ratchet!
+    const res1 = await comp.submit();
+    assert.equal(res1.ok, true);
+    assert.equal(plannedCalls.length, 1);
+    assert.equal(plannedCalls[0].id, "m-holdout-edit");
+    assert.equal(plannedCalls[0].body.preservePrivateHoldouts, true);
+    assert.equal(plannedCalls[0].body.lanes[0].ratchet.holdoutConfigured, true);
+    assert.equal(plannedCalls[0].body.lanes[0].ownedRegions?.length, 1);
+    assert.deepEqual(plannedCalls[0].body.lanes[0].ignoreUntrackedGlobs, ["tmp/**"]);
+    assert.equal(plannedCalls[0].body.gates[0].ratchet.holdoutConfigured, true);
+    assert.equal(plannedCalls[0].body.gates[0].ratchet.metrics[0].name, "gate_score");
+
+    // 2. Clicking "+ Add metric" on a holdout-only lane MUST preserve holdoutConfigured: true alongside the new public metric!
+    comp.open({ mode: "topology", mission: editMission });
+    const lane0Row = container.querySelector('[data-lane-index="0"]');
+    typeInto(lane0Row.querySelector('[data-field="ratchetMetricName"]'), "latency");
+    typeInto(lane0Row.querySelector('[data-field="ratchetMetricBaseline"]'), "50");
+    lane0Row.querySelector('[data-action="apply-ratchet-metric"]').click();
+    assert.equal(comp.validate().ok, true);
+    assert.equal(comp.draft.lanes[0].ratchet.holdoutConfigured, true);
+    assert.equal(comp.draft.lanes[0].ratchet.metrics[0].name, "latency");
+
+    // 3. Negative control: entering forbidden private holdoutCmd in gate ratchet JSON MUST fail validation!
+    const gateRatchetEl = container.querySelector('[data-field="gateRatchetJson"]');
+    assert.ok(gateRatchetEl);
+    typeInto(gateRatchetEl, '{"metrics":[{"name":"gate_score","baseline":95}],"holdoutCmd":"secret"}');
+    assert.equal(comp.validate().ok, false);
+    assert.ok(container.querySelector('[data-kind="ratchet"]'));
+    assertNoInlineStyleOrHandlers(container);
+    comp.destroy();
+  });
 });

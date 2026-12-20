@@ -44,8 +44,14 @@ const SSE_HEARTBEAT_MS = 15_000;
 
 function parseStrictBool(v, fallback = false) {
   if (v === undefined) return fallback;
-  if (v === true || v === "true" || v === 1 || v === "1") return true;
-  if (v === false || v === "false" || v === 0 || v === "0" || v === "" || v === null) return false;
+  if (typeof v === "boolean") return v;
+  if (typeof v === "number") return v !== 0;
+  if (typeof v === "string") {
+    const norm = v.trim().toLowerCase();
+    if (norm === "true" || norm === "1" || norm === "yes" || norm === "on") return true;
+    if (norm === "false" || norm === "0" || norm === "no" || norm === "off" || norm === "") return false;
+  }
+  if (v === null) return false;
   return Boolean(v);
 }
 
@@ -566,7 +572,7 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
       if (action === "freeze") {
         let mission = store.freezeContracts(missionId, { allowDirtyContracts: parseStrictBool(body.allowDirtyContracts, false) });
         let briefs = {};
-        if (body.provisionWorktrees !== false) {
+        if (parseStrictBool(body.provisionWorktrees, true)) {
           const prov = provisionWorktrees(store, mission.id);
           mission = prov.mission;
           briefs = prov.briefs;
@@ -574,14 +580,20 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
         return send(200, { ok: true, mission, briefs });
       }
       if (action === "verify-lane") {
-        const out = auditAndVerifyLane(store, missionId, body.laneId, {
-          runCmd: body.runCmd !== false,
+        const out = await auditAndVerifyLane(store, missionId, body.laneId, {
+          runCmd: parseStrictBool(body.runCmd, true),
           useAipc: parseStrictBool(body.useAipc, false),
+          ...(Number.isFinite(body.timeoutMs) ? { timeoutMs: body.timeoutMs } : {}),
+          ...(Number.isFinite(body.waitMs) ? { waitMs: body.waitMs } : {}),
         });
         return send(200, { ok: true, ...out });
       }
       if (action === "run-gate") {
-        const out = runMissionGate(store, missionId, body.gateId, { cleanupAfterPass: parseStrictBool(body.cleanupWorktrees, false) });
+        const out = await runMissionGate(store, missionId, body.gateId, {
+          cleanupAfterPass: parseStrictBool(body.cleanupWorktrees, false),
+          ...(Number.isFinite(body.timeoutMs) ? { timeoutMs: body.timeoutMs } : {}),
+          ...(Number.isFinite(body.waitMs) ? { waitMs: body.waitMs } : {}),
+        });
         return send(200, { ok: true, ...out });
       }
       if (action === "escalate") {
@@ -639,9 +651,10 @@ export async function startStudioServer(store, { port = 7878, fixedPort = false,
           remote: body.remote,
         });
         if (ingested?.ok !== false && parseStrictBool(body.runVerify, true)) {
-          const verifyOut = auditAndVerifyLane(store, missionId, body.laneId, {
+          const verifyOut = await auditAndVerifyLane(store, missionId, body.laneId, {
             runCmd: body.runCmd !== undefined ? parseStrictBool(body.runCmd, true) : true,
             ...(Number.isFinite(body.timeoutMs) ? { timeoutMs: body.timeoutMs } : {}),
+            ...(Number.isFinite(body.waitMs) ? { waitMs: body.waitMs } : {}),
           });
           return send(verifyOut?.result?.ok === false ? 400 : 200, {
             ...ingested,

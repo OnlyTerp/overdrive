@@ -606,8 +606,8 @@ export function planPodTournament({
   const pass2Apex = {
     podId: "apex",
     judgeCount: 4,
-    seedMode: "contextFile",
-    contextFile: resolvedContextFile,
+    seedMode: "context",
+    seedFile: resolvedContextFile,
     contextFiles: podResearchFiles,
     goal: apexGoal,
     roleSummary,

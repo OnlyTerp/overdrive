@@ -1108,4 +1108,228 @@ describe("Autonomous Stitch Intake (Wave 3 Deliverable #2)", () => {
     assert.deepEqual(Object.keys(migratedMixed.missionTopologies), ["OnlyTerp/adhd"]);
     assert.deepEqual(migratedMixed.missionTopologies["OnlyTerp/adhd"].lanes.map((l) => l.id), [mixLaneB]);
   });
+
+  it("8d2835a5: eliminates resume deadlock behind uncompleted/gated Wave 0 lanes, prevents cross-wave pairwise collisions, and enforces repo ownership autonomy across all candidate sources", async () => {
+    const dir = makeTempDir("stitch-w5-resume-autonomy");
+    const cpFile = path.join(dir, "deadlock-cp.json");
+
+    // 1. Wave 0 has 1 safe lane + 2 gated lanes (protected file & CREATE_SUGGESTIONS); Wave 1 depends ONLY on the safe Wave 0 lane.
+    //    Completing ONLY the safe Wave 0 lane MUST unblock Wave 1 without deadlocking on the uncompleted gated Wave 0 lanes!
+    const deadlockBossFights = [
+      {
+        id: "w0-safe",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 0 safe lane",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/a.mjs"],
+      },
+      {
+        id: "w0-protected",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 0 protected lane (stays uncompleted)",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["checks/rsi-benchmark.mjs"],
+      },
+      {
+        id: "w0-suggestions",
+        workspace: "fast-re",
+        repo: "OnlyTerp/fast-re",
+        title: "Wave 0 CREATE_SUGGESTIONS lane (stays uncompleted)",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["evals/x.mjs"],
+      },
+      {
+        id: "w1-followup",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Wave 1 lane depending only on w0-safe",
+        priority: "P1",
+        altitude: "HIGH",
+        ownedGlobs: ["src/a.mjs"],
+      },
+    ];
+
+    const initial = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive,fast-re",
+      bossFights: deadlockBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      outPath: cpFile,
+    });
+    const w0SafeLaneId = initial.waves[0].lanes.find((l) => l.candidateId === "w0-safe").id;
+    assert.deepEqual(initial.approvalManifest.autoExecutableLanes.map((l) => l.candidateId), ["w0-safe"]);
+
+    // Mark ONLY w0-safe completed (leaving w0-protected & w0-suggestions uncompleted in Wave 0!)
+    const cp = JSON.parse(readFileSync(cpFile, "utf8"));
+    cp.resumeState.completedLaneIds = [w0SafeLaneId];
+    writeFileSync(cpFile, JSON.stringify(cp, null, 2), "utf8");
+
+    const resumed = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive,fast-re",
+      bossFights: deadlockBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: cpFile,
+    });
+    assert.equal(resumed.resumeState.restoredFromCheckpoint, true);
+    assert.deepEqual(
+      resumed.approvalManifest.autoExecutableLanes.map((l) => l.candidateId),
+      ["w1-followup"],
+      "ready Wave 1 lane MUST promote even while unrelated/gated Wave 0 lanes remain uncompleted",
+    );
+    assert.equal(resumed.missionTopology.lanes.length, 1);
+    assert.equal(resumed.missionTopologies["OnlyTerp/overdrive"].lanes.length, 1);
+    assert.equal(validateTopology(resumed.missionTopology).ok, true);
+
+    // 2. Negative control: pairwise cross-wave overlap guard (L1(a) in W0, L2(a,c) in W1 dependsOn [L1], L3(c) in W0).
+    //    Completing ONLY L1 leaves BOTH L3 (W0) and L2 (W1) with unmetDeps=[], yet overlapping on src/c.mjs -> MUST NOT emit colliding topology!
+    const overlapCp = path.join(dir, "overlap-cp.json");
+    const triBossFights = [
+      { id: "a-first", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "L1", priority: "P0", altitude: "HIGH", ownedGlobs: ["src/a.mjs"] },
+      { id: "b-bridge", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "L2", priority: "P1", altitude: "HIGH", ownedGlobs: ["src/a.mjs", "src/c.mjs"] },
+      { id: "c-wave0", workspace: "adhd-overdrive", repo: "OnlyTerp/overdrive", title: "L3", priority: "P1", altitude: "MEDIUM", ownedGlobs: ["src/c.mjs"] },
+    ];
+    const tri0 = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: triBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      outPath: overlapCp,
+    });
+    const l1Id = tri0.waves[0].lanes.find((l) => l.candidateId === "a-first").id;
+    const triCp = JSON.parse(readFileSync(overlapCp, "utf8"));
+    triCp.resumeState.completedLaneIds = [l1Id];
+    writeFileSync(overlapCp, JSON.stringify(triCp, null, 2), "utf8");
+
+    const triResumed = await runStitchIntake({
+      pulse: SAMPLE_PULSE,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: triBossFights,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      resumePath: overlapCp,
+    });
+    assert.equal(validateTopology(triResumed.missionTopology).ok, true, "cross-wave promotion must NEVER emit colliding globs");
+    assert.deepEqual(triResumed.approvalManifest.autoExecutableLanes.map((l) => l.candidateId), ["c-wave0"]);
+    const deferredBridge = triResumed.approvalManifest.approvalGatedActions.find((a) => a.candidateId === "b-bridge");
+    assert.ok(deferredBridge?.reasons.includes("active_batch_overlap"));
+
+    // 3. Repo ownership & autonomy bypass negative controls across bossFightRecords, promote_to_solution, open_prs_sample, and poisoned pulse repos!
+    const poisonedPulse = structuredClone(SAMPLE_PULSE);
+    // Attempt to sneak restricted repo into adhd-overdrive pulse workspace entry
+    poisonedPulse.workspaces[0].repos = ["OnlyTerp/overdrive", "OnlyTerp/adhd", "OnlyTerp/terp-code"];
+    poisonedPulse.workspaces[0].recommended_actions.promote_to_solution = [
+      {
+        insight_id: "promote-foreign-restricted",
+        title: "Promote candidate targeting CREATE_SUGGESTIONS repo under CREATE_ASSETS workspace",
+        repo: "OnlyTerp/fast-re",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["evals/target.mjs"],
+      },
+      {
+        insight_id: "promote-unregistered-repo",
+        title: "Promote candidate targeting unregistered repo",
+        repo: "OnlyTerp/rogue-unregistered",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/rogue.mjs"],
+      },
+    ];
+    poisonedPulse.workspaces[0].open_prs_sample = [
+      {
+        number: 77,
+        title: "Open PR targeting restricted repo",
+        repo: "OnlyTerp/terp-code",
+        files: ["crates/core.rs"],
+      },
+    ];
+
+    const bypassBossFights = [
+      {
+        id: "bf-foreign-restricted",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/terp-code",
+        title: "Boss fight spoofing adhd-overdrive workspace to hit restricted terp-code repo",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/steal.rs"],
+      },
+      {
+        id: "bf-unregistered-repo",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/shadow-unregistered",
+        title: "Boss fight targeting unregistered repo under CREATE_ASSETS workspace",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/shadow.mjs"],
+      },
+      {
+        id: "bf-identity-conflict",
+        workspace: "adhd-overdrive",
+        workspaceId: "48bb16f7-9ffd-4606-b09c-139b8ac2bea4", // terp-code UUID!
+        repo: "OnlyTerp/overdrive",
+        title: "Conflicting workspace slug vs workspaceId",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/conflict.mjs"],
+      },
+      {
+        id: "bf-legit-owned",
+        workspace: "adhd-overdrive",
+        repo: "OnlyTerp/overdrive",
+        title: "Legitimate owned repo candidate",
+        priority: "P0",
+        altitude: "HIGH",
+        ownedGlobs: ["src/legit.mjs"],
+      },
+    ];
+
+    const ownershipOut = await runStitchIntake({
+      pulse: poisonedPulse,
+      manifest: SAMPLE_MANIFEST,
+      workspaceFilter: "adhd-overdrive",
+      bossFights: bypassBossFights,
+      includePrHarvests: true,
+      fleet: MOCK_FLEET,
+      skipAipcProbe: true,
+      maxLanes: 20,
+    });
+
+    const autoCands = new Set(ownershipOut.approvalManifest.autoExecutableLanes.map((l) => l.candidateId));
+    assert.deepEqual([...autoCands], ["bf-legit-owned"], "ONLY the genuinely owned CREATE_ASSETS candidate may be auto-executable");
+
+    const gatedByCand = new Map(
+      ownershipOut.approvalManifest.approvalGatedActions
+        .filter((a) => a.candidateId)
+        .map((a) => [a.candidateId, a]),
+    );
+    const expectedBlocks = [
+      ["bf-foreign-restricted", "repo_outside_workspace_ownership"],
+      ["bf-unregistered-repo", "unregistered_repo"],
+      ["bf-identity-conflict", "workspace_identity_conflict"],
+      ["promote-foreign-restricted", "repo_outside_workspace_ownership"],
+      ["promote-unregistered-repo", "unregistered_repo"],
+      ["pr-77", "repo_outside_workspace_ownership"],
+    ];
+    for (const [cid, reason] of expectedBlocks) {
+      const g = gatedByCand.get(cid);
+      assert.ok(g, `expected "${cid}" in approvalGatedActions`);
+      assert.equal(g.autonomy, "CREATE_SUGGESTIONS", `"${cid}" must be forced to CREATE_SUGGESTIONS`);
+      assert.ok(g.reasons.includes(reason), `"${cid}" expected reason "${reason}", got ${JSON.stringify(g.reasons)}`);
+    }
+    assert.deepEqual(Object.keys(ownershipOut.missionTopologies), ["OnlyTerp/overdrive"]);
+  });
 });

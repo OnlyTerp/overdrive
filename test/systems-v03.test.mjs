@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +12,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { ingestCloudArtifact } from "../src/cloud-fleet.mjs";
 import { acquireSlot, isPidAlive, runWithCompute, withSlot } from "../src/compute.mjs";
 import { integrateMission } from "../src/integrate.mjs";
 import { createToolHandler } from "../src/mcp.mjs";
@@ -48,6 +50,7 @@ import {
   laneScratchEnv,
   mountReadOnlyJunctions,
   provisionWorktrees,
+  runCommandChecked,
   runMissionGate,
   unmountJunctionSafe,
 } from "../src/worktree.mjs";
@@ -1716,7 +1719,7 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     //    MUST NOT mark completed or destroy lane worktrees!
     const httpGateRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/run-gate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
       body: JSON.stringify({ gateId: "g1", cleanupWorktrees: true }),
     });
     assert.equal(httpGateRes.status, 200);
@@ -1750,7 +1753,7 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
 
     const httpPartialDryRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/integrate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
       body: JSON.stringify({ laneIds: ["lane-a"] }),
     });
     assert.equal(httpPartialDryRes.status, 200);
@@ -1764,7 +1767,7 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     // 5. Explicit promoteToRepoRoot: true on partial laneIds -> fails closed with PARTIAL_PROMOTION_BLOCKED across JS, MCP, and HTTP!
     const httpPartialBlockedRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/integrate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token },
+      headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
       body: JSON.stringify({ laneIds: ["lane-a"], promoteToRepoRoot: true }),
     });
     assert.equal(httpPartialBlockedRes.status, 400);
@@ -2149,5 +2152,461 @@ describe("Wave 4 P0/P1 Hardening: Stage 6 unintegrated gate safety, partial prom
     const optAfterComplete = runMissionGate(store, mHo.id, "g-opt");
     assert.equal(optAfterComplete.result.ok, false);
     assert.equal(store.getMission(mHo.id).state, "completed", "completed mission must never be reopened by diagnostic gate failure");
+  });
+});
+
+describe("Wave 5 P1 Hardening: Compute Promise Await, Stale Holdout Guard & Post-Verify / verifyCmd Integrity (c0063bf7 + b1a31db9 + c93aae1d)", () => {
+  it("c0063bf7: verification helpers await compute promises under same-process slot contention & async runners across direct, MCP, and HTTP without unhandled rejections", async () => {
+    const repo = initMonolithRepo();
+    const dataDir = makeTempDir("w5-promise-data");
+    const lockDir = makeTempDir("w5-promise-locks");
+    setTempEnv("OVERDRIVE_LOCK_DIR", lockDir);
+
+    const store = new OverdriveStore(dataDir);
+    const srv = await startStudioServer(store, { port: 0, fixedPort: false });
+    cleanupFns.push(async () => {
+      await srv.close();
+      store.close();
+    });
+
+    const m = store.createMission({ title: "Wave 5 Promise Await", goal: "Await compute promises cleanly", repoRoot: repo });
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          title: "Core",
+          ownedGlobs: ["src/core/**"],
+          offload: "local",
+          verifyCmd: "node -e \"console.log('LANE_VERIFY_PASS')\"",
+        },
+      ],
+      gates: [
+        {
+          id: "g1",
+          title: "Gate 1",
+          offload: "local",
+          required: true,
+          cmd: "node -e \"console.log('GATE_PASS')\"",
+        },
+      ],
+    });
+    store.freezeContracts(m.id);
+    provisionWorktrees(store, m.id);
+    const laneWt = store.getMission(m.id).lanes[0].worktreePath;
+    cleanupFns.push(() => cleanupWorktrees(store, m.id));
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    cleanupFns.push(() => process.off("unhandledRejection", onUnhandled));
+
+    // 1. Async runner in auditAndVerifyLane, runCommandChecked, and runMissionGate returns a Promise that resolves cleanly!
+    const asyncLaneOut = await auditAndVerifyLane(store, m.id, "core", {
+      lockDir,
+      runner: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return { exitCode: 0, stdout: "ASYNC_RUNNER_OK\n", stderr: "" };
+      },
+    });
+    assert.equal(asyncLaneOut.result.ok, true);
+    assert.equal(asyncLaneOut.result.exitCode, 0);
+    assert.equal(asyncLaneOut.mission.lanes[0].status, "verified");
+
+    const asyncCmdOut = await runCommandChecked("echo hi", {
+      cwd: laneWt,
+      offload: "local",
+      lockDir,
+      runner: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return { exitCode: 0, stdout: "CMD_OK\n", stderr: "" };
+      },
+    });
+    assert.equal(asyncCmdOut.exitCode, 0);
+    assert.match(asyncCmdOut.stdout, /CMD_OK/);
+
+    const asyncGateOut = await runMissionGate(store, m.id, "g1", {
+      lockDir,
+      runner: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return { exitCode: 0, stdout: "GATE_ASYNC_OK\n", stderr: "" };
+      },
+    });
+    assert.equal(asyncGateOut.result.ok, true);
+    assert.equal(asyncGateOut.result.exitCode, 0);
+
+    // 2. Same-process local-heavy slot contention: hold slot for 150ms while MCP & HTTP verify/gate await release!
+    const holdSlotMs = (ms) => {
+      const slot = acquireSlot("local-heavy", { limit: 1, lockDir, waitMs: 500 });
+      const timer = setTimeout(() => slot.release(), ms);
+      return { slot, timer };
+    };
+
+    const handler = createToolHandler(store);
+    const hold1 = holdSlotMs(150);
+    try {
+      const mcpVerify = await handler("overdrive_verify", { missionId: m.id, laneId: "core" });
+      assert.equal(mcpVerify.result.ok, true);
+      assert.equal(mcpVerify.result.exitCode, 0);
+      assert.equal(mcpVerify.mission.lanes[0].status, "verified");
+    } finally {
+      clearTimeout(hold1.timer);
+      hold1.slot.release();
+    }
+
+    const hold2 = holdSlotMs(150);
+    try {
+      const mcpGate = await handler("overdrive_gate", { missionId: m.id, gateId: "g1" });
+      assert.equal(mcpGate.result.ok, true);
+      assert.equal(mcpGate.result.exitCode, 0);
+    } finally {
+      clearTimeout(hold2.timer);
+      hold2.slot.release();
+    }
+
+    const hold3 = holdSlotMs(150);
+    try {
+      const httpVerifyRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/verify-lane`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
+        body: JSON.stringify({ laneId: "core" }),
+      });
+      assert.equal(httpVerifyRes.status, 200);
+      const httpVerifyJson = await httpVerifyRes.json();
+      assert.equal(httpVerifyJson.result.ok, true);
+      assert.equal(httpVerifyJson.result.exitCode, 0);
+    } finally {
+      clearTimeout(hold3.timer);
+      hold3.slot.release();
+    }
+
+    const hold4 = holdSlotMs(150);
+    try {
+      const httpGateRes = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/run-gate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
+        body: JSON.stringify({ gateId: "g1" }),
+      });
+      assert.equal(httpGateRes.status, 200);
+      const httpGateJson = await httpGateRes.json();
+      assert.equal(httpGateJson.result.ok, true);
+      assert.equal(httpGateJson.result.exitCode, 0);
+    } finally {
+      clearTimeout(hold4.timer);
+      hold4.slot.release();
+    }
+
+    // 3. Negative control: SLOT_BUSY timeout under same-process contention rejects cleanly with HTTP 503,
+    //    ZERO unhandled rejections, ZERO bogus failed SQLite receipt, and ZERO state regression!
+    const prevReceiptId = store.getMission(m.id).lanes[0].lastReceiptId;
+    const prevMissionState = store.getMission(m.id).state;
+    const busySlot = acquireSlot("local-heavy", { limit: 1, lockDir, waitMs: 500 });
+    try {
+      await assert.rejects(
+        () => auditAndVerifyLane(store, m.id, "core", { lockDir, waitMs: 80 }),
+        (err) => err?.code === "SLOT_BUSY",
+      );
+      await assert.rejects(
+        () => runMissionGate(store, m.id, "g1", { lockDir, waitMs: 80 }),
+        (err) => err?.code === "SLOT_BUSY",
+      );
+      const httpBusy = await fetch(`${srv.origin}/api/missions/${encodeURIComponent(m.id)}/verify-lane`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Overdrive-Token": srv.token, Connection: "close" },
+        body: JSON.stringify({ laneId: "core", waitMs: 80 }),
+      });
+      assert.equal(httpBusy.status, 503);
+      const httpBusyJson = await httpBusy.json();
+      assert.match(httpBusyJson.error, /SLOT_BUSY/);
+    } finally {
+      busySlot.release();
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(unhandled.length, 0, `expected 0 unhandled rejections, got: ${unhandled.map(String).join("; ")}`);
+    assert.equal(store.getMission(m.id).lanes[0].lastReceiptId, prevReceiptId, "SLOT_BUSY must not write a bogus failed receipt");
+    assert.equal(store.getMission(m.id).lanes[0].status, "verified");
+    assert.equal(store.getMission(m.id).state, prevMissionState);
+  });
+
+  it("b1a31db9: planMission rejects stale holdoutConfigured badges even when public metrics are present, and keeps SQLite & disk holdouts aligned", () => {
+    const repo = initMonolithRepo();
+    const dataDir = makeTempDir("w5-holdout-data");
+    const privDir = makeTempDir("w5-holdout-priv");
+    setTempEnv("OVERDRIVE_PRIVATE_DIR", privDir);
+
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Stale Badge Guard", goal: "Fail closed on unbacked holdoutConfigured", repoRoot: repo });
+    // Negative control 1: lane with BOTH public metrics AND holdoutConfigured: true but NO backing private holdout -> MUST fail closed!
+    const badLane = store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          ownedGlobs: ["src/core/**"],
+          verifyCmd: "node -v",
+          ratchet: {
+            metrics: [{ name: "parity", baseline: 90, op: ">=", maxRegression: 0 }],
+            holdoutConfigured: true,
+          },
+        },
+      ],
+      privateDir: privDir,
+    });
+    assert.equal(badLane.ok, false);
+    assert.ok(badLane.errors.some((e) => /MISSING_PRIVATE_HOLDOUT.*Lane "core"/.test(e)));
+    assert.equal(store.getMission(m.id).lanes.length, 0, "failed planMission must not leave stale SQLite lane badges");
+
+    // Negative control 2: gate with BOTH public metrics AND holdoutConfigured: true but NO backing private holdout -> MUST fail closed!
+    const badGate = store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "core", ownedGlobs: ["src/core/**"], verifyCmd: "node -v" }],
+      gates: [
+        {
+          id: "g1",
+          title: "Gate 1",
+          cmd: "node -v",
+          required: true,
+          ratchet: {
+            metrics: [{ name: "gate_score", baseline: 95, op: ">=", maxRegression: 0 }],
+            holdoutConfigured: true,
+          },
+        },
+      ],
+      privateDir: privDir,
+    });
+    assert.equal(badGate.ok, false);
+    assert.ok(badGate.errors.some((e) => /MISSING_PRIVATE_HOLDOUT.*Gate "g1"/.test(e)));
+    assert.equal(store.getMission(m.id).gates.length, 0, "failed planMission must not leave stale SQLite gate badges");
+
+    // Positive control: seed backing holdouts, then re-plan WITH preservePrivateHoldouts: true -> succeeds & preserves both!
+    const seeded = store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          ownedGlobs: ["src/core/**"],
+          verifyCmd: "node -v",
+          ratchet: {
+            metrics: [{ name: "parity", baseline: 90, op: ">=", maxRegression: 0 }],
+            holdoutCmd: "node -e \"process.exit(0)\"",
+          },
+        },
+      ],
+      gates: [
+        {
+          id: "g1",
+          title: "Gate 1",
+          cmd: "node -v",
+          required: true,
+          ratchet: {
+            metrics: [{ name: "gate_score", baseline: 95, op: ">=", maxRegression: 0 }],
+            holdoutCmd: "node -e \"process.exit(0)\"",
+          },
+        },
+      ],
+      privateDir: privDir,
+    });
+    assert.equal(seeded.ok, true);
+
+    const edited = store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          title: "Core Edited",
+          ownedGlobs: ["src/core/**"],
+          verifyCmd: "node -v",
+          ratchet: {
+            metrics: [{ name: "parity", baseline: 92, op: ">=", maxRegression: 0 }],
+            holdoutConfigured: true,
+          },
+        },
+      ],
+      gates: [
+        {
+          id: "g1",
+          title: "Gate 1 Edited",
+          cmd: "node -v",
+          required: true,
+          ratchet: {
+            metrics: [{ name: "gate_score", baseline: 96, op: ">=", maxRegression: 0 }],
+            holdoutConfigured: true,
+          },
+        },
+      ],
+      preservePrivateHoldouts: true,
+      privateDir: privDir,
+    });
+    assert.equal(edited.ok, true, (edited.errors || []).join("; "));
+    const diskHoldouts = loadPrivateHoldout(m.id, null, privDir);
+    assert.deepEqual(Object.keys(diskHoldouts).sort(), ["gate:g1", "lane:core"]);
+    assert.equal(edited.mission.lanes[0].ratchet.holdoutConfigured, true);
+    assert.equal(edited.mission.gates[0].ratchet.holdoutConfigured, true);
+  });
+
+  it("c93aae1d: verifyCmd mutations fail closed and integrateMission blocks post-verify dirty edits, new commits, ref moves, and cloud ingestions", async () => {
+    const repo = initMonolithRepo();
+    const initialHead = runGit(repo, "rev-parse", "HEAD").stdout.trim();
+    const initialCalc = readFileSync(path.join(repo, "src", "core", "calc.mjs"), "utf8");
+    const dataDir = makeTempDir("w5-postverify-data");
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    // 1. Negative controls for verifyCmd mutating frozen contract, out-of-scope file, and owned file DURING auditAndVerifyLane!
+    const mMut = store.createMission({ title: "VerifyCmd Mutation Guard", goal: "Block mutations inside verifyCmd", repoRoot: repo });
+    store.planMission(mMut.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "mut-contract",
+          ownedGlobs: ["src/core/**"],
+          offload: "local",
+          verifyCmd: "node -e \"require('node:fs').appendFileSync('src/contracts.mjs', '// tampered\\n')\"",
+        },
+        {
+          id: "mut-oos",
+          ownedGlobs: ["src/ui/**"],
+          offload: "local",
+          verifyCmd: "node -e \"require('node:fs').writeFileSync('sneaky-oos.txt', 'escape')\"",
+        },
+        {
+          id: "mut-owned",
+          ownedGlobs: ["docs/**"],
+          offload: "local",
+          verifyCmd: "node -e \"require('node:fs').mkdirSync('docs', { recursive: true }); require('node:fs').writeFileSync('docs/mutated.md', 'dirty')\"",
+        },
+      ],
+    });
+    store.freezeContracts(mMut.id);
+    provisionWorktrees(store, mMut.id);
+    cleanupFns.push(() => cleanupWorktrees(store, mMut.id));
+
+    const vContract = await auditAndVerifyLane(store, mMut.id, "mut-contract");
+    assert.equal(vContract.result.ok, false);
+    assert.equal(vContract.result.scopeOk, false);
+    assert.match(vContract.result.violation, /CONTRACT_TAMPERED/);
+
+    const vOos = await auditAndVerifyLane(store, mMut.id, "mut-oos");
+    assert.equal(vOos.result.ok, false);
+    assert.equal(vOos.result.scopeOk, false);
+    assert.match(vOos.result.violation, /SCOPE_VIOLATION/);
+
+    const vOwned = await auditAndVerifyLane(store, mMut.id, "mut-owned");
+    assert.equal(vOwned.result.ok, false);
+    assert.match(vOwned.result.violation, /VERIFY_MUTATED_WORKTREE/);
+    assert.equal(store.getMission(mMut.id).lanes.find((l) => l.id === "mut-owned").status, "failed");
+
+    // 2. Post-verify tamper negative controls in integrateMission: dirty edit, new commit, branch ref move, and cloud ingest (patch + branch)!
+    const mInt = store.createMission({ title: "Post-Verify Integrity", goal: "Block unverified edits before merge", repoRoot: repo });
+    store.planMission(mInt.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [
+        {
+          id: "core",
+          title: "Core",
+          ownedGlobs: ["src/core/**"],
+          offload: "local",
+          verifyCmd: "node -e \"console.log('CORE_OK')\"",
+        },
+      ],
+    });
+    store.freezeContracts(mInt.id);
+    const { mission: swarming } = provisionWorktrees(store, mInt.id);
+    const coreWt = swarming.lanes[0].worktreePath;
+    const coreBranch = swarming.lanes[0].branchName;
+    cleanupFns.push(() => cleanupWorktrees(store, mInt.id));
+
+    writeFileSync(path.join(coreWt, "src", "core", "calc.mjs"), "export const score = () => 200;\n", "utf8");
+    runGit(coreWt, "add", "src/core/calc.mjs");
+    runGit(coreWt, "commit", "-m", "verified commit");
+    const vClean = await auditAndVerifyLane(store, mInt.id, "core");
+    assert.equal(vClean.result.ok, true);
+    const verifiedCommitSha = runGit(coreWt, "rev-parse", "HEAD").stdout.trim();
+
+    // Negative control A: post-verify dirty edit to owned file -> MUST fail with UNVERIFIED_LANE_MUTATED and NOT auto-commit!
+    writeFileSync(path.join(coreWt, "src", "core", "calc.mjs"), "export const score = () => 666;\n", "utf8");
+    const dirtyPostVerify = await integrateMission(store, mInt.id, { runGates: false, runHoldouts: false });
+    assert.equal(dirtyPostVerify.ok, false);
+    assert.match(dirtyPostVerify.error, /UNVERIFIED_LANE_MUTATED/);
+    assert.equal(runGit(coreWt, "rev-parse", "HEAD").stdout.trim(), verifiedCommitSha, "must NOT auto-commit unverified dirty edit");
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // Negative control B: post-verify new commit on lane branch -> MUST fail with UNVERIFIED_LANE_MUTATED!
+    runGit(coreWt, "add", "src/core/calc.mjs");
+    runGit(coreWt, "commit", "-m", "unverified post-verify commit");
+    const commitPostVerify = await integrateMission(store, mInt.id, { runGates: false, runHoldouts: false });
+    assert.equal(commitPostVerify.ok, false);
+    assert.match(commitPostVerify.error, /UNVERIFIED_LANE_MUTATED/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // Negative control C: reset worktree to verified commit, then move branch ref externally -> MUST fail with UNVERIFIED_LANE_MUTATED!
+    const extraCommitSha = runGit(coreWt, "rev-parse", "HEAD").stdout.trim();
+    runGit(coreWt, "reset", "--hard", verifiedCommitSha);
+    // Detach worktree at verifiedCommitSha and point branchName to extraCommitSha to simulate branch ref move
+    runGit(coreWt, "checkout", "--detach", verifiedCommitSha);
+    runGit(repo, "update-ref", `refs/heads/${coreBranch}`, extraCommitSha);
+    const refMovePostVerify = await integrateMission(store, mInt.id, { runGates: false, runHoldouts: false });
+    assert.equal(refMovePostVerify.ok, false);
+    assert.match(refMovePostVerify.error, /UNVERIFIED_LANE_MUTATED/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // Restore branch checkout at verifiedCommitSha
+    runGit(repo, "update-ref", `refs/heads/${coreBranch}`, verifiedCommitSha);
+    runGit(coreWt, "checkout", coreBranch);
+
+    // Negative control D: cloud patch ingestion AFTER verify MUST immediately invalidate verification and block integrateMission!
+    const patchText = [
+      "diff --git a/src/core/calc.mjs b/src/core/calc.mjs",
+      "--- a/src/core/calc.mjs",
+      "+++ b/src/core/calc.mjs",
+      "@@ -1 +1 @@",
+      "-export const score = () => 200;",
+      "+export const score = () => 300;",
+      "",
+    ].join("\n");
+    const patchSha = createHash("sha256").update(patchText, "utf8").digest("hex");
+    const patchIngest = ingestCloudArtifact(store, mInt.id, "core", { patchText, expectedSha256: patchSha });
+    assert.equal(patchIngest.ok, true);
+    assert.equal(store.getMission(mInt.id).lanes[0].status, "active", "cloud patch ingest must invalidate lane verification");
+    assert.equal(store.getMission(mInt.id).lanes[0].lastVerify, null);
+    const patchBypass = await integrateMission(store, mInt.id, { runGates: false, runHoldouts: false });
+    assert.equal(patchBypass.ok, false);
+    assert.match(patchBypass.error, /UNVERIFIED_LANES/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+
+    // Re-verify cleanly after patch, then test Negative control E: cloud branch ingestion invalidates verification too!
+    runGit(coreWt, "add", "src/core/calc.mjs");
+    runGit(coreWt, "commit", "-m", "commit patched calc");
+    assert.equal((await auditAndVerifyLane(store, mInt.id, "core")).result.ok, true);
+
+    const cloudBranchName = "cloud/w5-postverify-branch";
+    runGit(repo, "branch", cloudBranchName, verifiedCommitSha);
+    const tmpCloudWt = makeTempDir("w5-cloud-br");
+    runGit(repo, "worktree", "add", tmpCloudWt, cloudBranchName);
+    try {
+      writeFileSync(path.join(tmpCloudWt, "src", "core", "extra.mjs"), "export const extra = 42;\n", "utf8");
+      runGit(tmpCloudWt, "add", "src/core/extra.mjs");
+      runGit(tmpCloudWt, "commit", "-m", "cloud branch commit");
+    } finally {
+      runGit(repo, "worktree", "remove", "--force", tmpCloudWt);
+    }
+
+    const branchIngest = ingestCloudArtifact(store, mInt.id, "core", { branchRef: cloudBranchName });
+    assert.equal(branchIngest.ok, true);
+    assert.equal(store.getMission(mInt.id).lanes[0].status, "active", "cloud branch ingest must invalidate lane verification");
+    const branchBypass = await integrateMission(store, mInt.id, { runGates: false, runHoldouts: false });
+    assert.equal(branchBypass.ok, false);
+    assert.match(branchBypass.error, /UNVERIFIED_LANES/);
+    assert.equal(runGit(repo, "rev-parse", "HEAD").stdout.trim(), initialHead);
+    assert.equal(readFileSync(path.join(repo, "src", "core", "calc.mjs"), "utf8"), initialCalc);
+
+    // Positive control: re-verify after cloud branch ingest -> integrateMission succeeds and promotes!
+    assert.equal((await auditAndVerifyLane(store, mInt.id, "core")).result.ok, true);
+    const finalOk = await integrateMission(store, mInt.id, { runGates: false, runHoldouts: false });
+    assert.equal(finalOk.ok, true, finalOk.error);
+    assert.equal(finalOk.fastForwarded, true);
+    assert.match(readFileSync(path.join(repo, "src", "core", "extra.mjs"), "utf8"), /extra = 42/);
   });
 });

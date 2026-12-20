@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmdirSync,
   statSync,
@@ -575,42 +577,54 @@ export function inspectLaneWorktree(store, missionId, laneId, { receiptId = null
   };
 }
 
-/**
- * Inspect changed + untracked files against freezeCommit, enforce contract immutability,
- * ownedGlobs + ownedRegions containment, untracked artifact filtering, verifyCmd via compute.mjs,
- * and fail-closed ratchet evaluation.
- */
-export function auditAndVerifyLane(
-  store,
-  missionId,
-  laneId,
-  {
-    runCmd = true,
-    timeoutMs = 120_000,
-    useAipc = false,
-    offload = undefined,
-    ownedRegions = undefined,
-    ignoreUntrackedGlobs = undefined,
-    readOnlyMounts = undefined,
-    ratchet = undefined,
-    expectedNonce = null,
-    runner = null,
-    aipcScript = undefined,
-    devinBridge = undefined,
-    lockDir = undefined,
-  } = {},
-) {
-  const m = store.requireMission(missionId);
-  assertMutableRealMission(m);
-  const lane = m.lanes.find((l) => l.id === laneId);
-  if (!lane) {
-    const err = new Error(`Unknown lane "${laneId}" in mission "${m.id}".`);
-    err.status = 404;
-    throw err;
-  }
-  if (!m.freezeCommit) throw new Error(`Mission "${m.id}" has no freezeCommit.`);
+function isThenable(v) {
+  return Boolean(v && (typeof v === "object" || typeof v === "function") && typeof v.then === "function");
+}
 
-  const targetDir = lane.worktreePath && existsSync(lane.worktreePath) ? lane.worktreePath : m.repoRoot;
+function sha256Text(text) {
+  return createHash("sha256").update(String(text || ""), "utf8").digest("hex");
+}
+
+function cmpAscii(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function parsePorcelainZLocal(raw) {
+  const tokens = String(raw || "").split("\0");
+  const out = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i++];
+    if (!tok) continue;
+    const x = tok[0] || " ";
+    const y = tok[1] || " ";
+    const relPath = tok.slice(3).replaceAll("\\", "/");
+    let oldPath = null;
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      oldPath = (tokens[i++] || "").replaceAll("\\", "/") || null;
+    }
+    out.push({
+      xy: `${x}${y}`,
+      untracked: x === "?" && y === "?",
+      path: relPath,
+      oldPath,
+    });
+  }
+  return out;
+}
+
+/**
+ * Compute a deterministic audit + cryptographic snapshot of a lane workspace against freezeCommit.
+ * Shared across Stage 4 pre/post-verifyCmd audits and Stage 6 integration verification binding.
+ */
+export function computeLaneVerificationSnapshot(
+  m,
+  lane,
+  targetDir,
+  { ownedRegions = undefined, readOnlyMounts = undefined, ignoreUntrackedGlobs = undefined } = {},
+) {
   const effectiveRegions = Array.isArray(ownedRegions) ? ownedRegions : (lane.ownedRegions || []);
   const effectiveMounts = Array.isArray(readOnlyMounts) ? readOnlyMounts : (lane.readOnlyMounts || []);
   const effectiveIgnoreUntracked = [
@@ -618,12 +632,12 @@ export function auditAndVerifyLane(
     ...(Array.isArray(lane.ignoreUntrackedGlobs) ? lane.ignoreUntrackedGlobs : []),
     ...(Array.isArray(ignoreUntrackedGlobs) ? ignoreUntrackedGlobs : []),
   ];
-  const effectiveRatchet = ratchet ?? lane.ratchet ?? null;
 
   const diffRes = spawnSync("git", ["-C", targetDir, "diff", "--name-status", "-z", "-M", m.freezeCommit], {
     shell: false,
     windowsHide: true,
     encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
   });
   if (diffRes.status !== 0) {
     throw new Error(`git diff failed in "${targetDir}": ${(diffRes.stderr || diffRes.stdout || "").trim()}`);
@@ -634,77 +648,76 @@ export function auditAndVerifyLane(
     shell: false,
     windowsHide: true,
     encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
   });
+  if (untrackedRes.status !== 0) {
+    throw new Error(`git ls-files failed in "${targetDir}": ${(untrackedRes.stderr || untrackedRes.stdout || "").trim()}`);
+  }
   const rawUntrackedPaths = (untrackedRes.stdout || "")
     .split("\0")
     .map((s) => s.trim().replaceAll("\\", "/"))
     .filter(Boolean);
 
+  const porcelainRes = spawnSync("git", ["-C", targetDir, "status", "--porcelain", "-uall", "-z"], {
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const porcelainEntries = porcelainRes.status === 0 ? parsePorcelainZLocal(porcelainRes.stdout) : [];
+  const porcelainUntracked = porcelainEntries.filter((e) => e.untracked).map((e) => e.path);
+  const combinedRawUntracked = Array.from(new Set([...rawUntrackedPaths, ...porcelainUntracked]));
+
   const { ignoredUntrackedFiles, activeUntrackedPaths: untrackedPaths } = classifyUntrackedPaths(
     targetDir,
-    rawUntrackedPaths,
+    combinedRawUntracked,
     effectiveMounts,
     effectiveIgnoreUntracked,
   );
 
-  const changedFiles = Array.from(new Set([...parsedEntries.map((e) => e.path), ...untrackedPaths]));
+  const changedFiles = Array.from(new Set([...parsedEntries.map((e) => e.path), ...untrackedPaths])).sort(cmpAscii);
   const allTouchedPaths = Array.from(
     new Set([
       ...parsedEntries.flatMap((e) => (e.oldPath ? [e.path, e.oldPath] : [e.path])),
       ...untrackedPaths,
     ]),
-  );
+  ).sort(cmpAscii);
   const headSha = tryGit(targetDir, ["rev-parse", "HEAD"])?.trim() || m.freezeCommit;
 
-  let diffSnapshot = null;
-  try {
-    diffSnapshot = collectLaneDiff({ mission: m, lane, targetDir });
-  } catch {}
-
-  const dirtySnapshot = parseDirtyPorcelain(tryGit(targetDir, ["status", "--porcelain"]), lane, m.contracts);
-  const commitsSnapshot = parseGitLog(tryGit(targetDir, ["log", "-n", "8", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI"]));
-  const buildInspectionSnapshot = (status, scopeOk, result) => ({
-    schemaVersion: SCHEMA_VERSION,
-    ok: true,
-    missionId: m.id,
-    laneId: lane.id,
-    title: lane.title,
-    status,
-    source: "receipt",
-    synthetic: false,
-    branch: lane.branchName || lane.branch || null,
-    worktreePath: lane.worktreePath || null,
-    exists: Boolean(lane.worktreePath && existsSync(lane.worktreePath)),
-    freezeCommit: m.freezeCommit || null,
-    headSha,
-    dirtyFiles: dirtySnapshot,
-    recentCommits: commitsSnapshot,
-    contracts: diffSnapshot?.contracts || [],
-    lastVerify: result,
-    scopeOk,
-    ownedGlobs: lane.ownedGlobs,
-    verifyCmd: lane.verifyCmd,
-    offload: lane.offload,
-    worker: lane.worker,
-    verifier: lane.verifier,
-    telemetry: {
-      model: lane.worker?.model ?? null,
-      harness: lane.worker?.harness ?? null,
-      headSha,
-      durationMs: result.durationMs ?? null,
-      filesChanged: changedFiles,
-    },
+  const stagedRawRes = spawnSync("git", ["-C", targetDir, "diff", "--cached", "--raw", "-z", "HEAD"], {
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
   });
+  const stagedRaw = stagedRawRes.status === 0 ? String(stagedRawRes.stdout || "") : "";
 
-  // 1. Contract tamper check.
+  const trackedDirtyEntries = porcelainEntries.filter((e) => !e.untracked);
+  const hasTrackedDirty = trackedDirtyEntries.length > 0;
+  const hasUncommittedChanges = hasTrackedDirty || untrackedPaths.length > 0;
+
+  // 1. Contract tamper check (existence, non-symlink, and exact SHA-256).
   const tamperedContracts = [];
-  for (const c of m.contracts) {
+  const contractHashes = [];
+  const sortedContracts = [...(m.contracts || [])].sort((a, b) => cmpAscii(a.path, b.path));
+  for (const c of sortedContracts) {
     const full = path.join(targetDir, c.path);
-    if (!existsSync(full)) {
+    let lst = null;
+    try {
+      lst = lstatSync(full);
+    } catch {}
+    if (!lst) {
       tamperedContracts.push({ path: c.path, reason: "missing" });
+      contractHashes.push({ path: c.path, status: "missing" });
+      continue;
+    }
+    if (lst.isSymbolicLink()) {
+      tamperedContracts.push({ path: c.path, reason: "symlink" });
+      contractHashes.push({ path: c.path, status: "symlink" });
       continue;
     }
     const curHash = sha256File(full);
+    contractHashes.push({ path: c.path, sha256: curHash });
     if (curHash !== c.sha256) {
       tamperedContracts.push({ path: c.path, expected: c.sha256, actual: curHash });
     }
@@ -767,23 +780,222 @@ export function auditAndVerifyLane(
     }
   }
 
-  if (tamperedContracts.length > 0 || outOfScopeFiles.length > 0) {
+  // 3. Deterministic content digest across all changed + active untracked files + frozen contracts.
+  const fileHashes = changedFiles.map((rel) => {
+    const full = path.join(targetDir, rel);
+    let lst = null;
+    try {
+      lst = lstatSync(full);
+    } catch {}
+    if (!lst) return { path: rel, kind: "deleted" };
+    if (lst.isSymbolicLink()) {
+      let target = "";
+      try {
+        target = readlinkSync(full);
+      } catch {}
+      return { path: rel, kind: "symlink", target };
+    }
+    if (lst.isDirectory()) return { path: rel, kind: "dir" };
+    return { path: rel, kind: "file", sha256: sha256File(full) };
+  });
+
+  const treeSha256 = sha256Text(
+    JSON.stringify({
+      freezeCommit: m.freezeCommit,
+      files: fileHashes,
+      contracts: contractHashes,
+    }),
+  );
+  const trackedDirtySummary = trackedDirtyEntries
+    .map((e) => ({ xy: e.xy, path: e.path, oldPath: e.oldPath || null }))
+    .sort((a, b) => cmpAscii(a.path, b.path) || cmpAscii(a.xy, b.xy));
+  const stateSha256 = sha256Text(
+    JSON.stringify({
+      freezeCommit: m.freezeCommit,
+      headSha,
+      hasUncommittedChanges,
+      stagedRawSha256: sha256Text(stagedRaw),
+      trackedDirtySummary,
+      treeSha256,
+    }),
+  );
+
+  return {
+    parsedEntries,
+    ignoredUntrackedFiles,
+    untrackedPaths,
+    changedFiles,
+    allTouchedPaths,
+    headSha,
+    hasUncommittedChanges,
+    tamperedContracts,
+    outOfScopeFiles,
+    regionViolations,
+    treeSha256,
+    stateSha256,
+  };
+}
+
+/**
+ * Compute the matching `treeSha256` for a committed git ref (used when verifying branch-only lanes without a worktree).
+ */
+export function computeCommittedLaneTreeSha256(m, repoRoot, commitSha) {
+  const nsRes = spawnSync("git", ["-C", repoRoot, "diff", "--name-status", "-z", "-M", m.freezeCommit, commitSha], {
+    shell: false,
+    windowsHide: true,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (nsRes.status !== 0) {
+    throw new Error(`git diff failed for committed lane "${commitSha}": ${(nsRes.stderr || nsRes.stdout || "").trim()}`);
+  }
+  const parsedEntries = parseNameStatusZ(nsRes.stdout);
+  const changedFiles = Array.from(new Set(parsedEntries.map((e) => e.path))).sort(cmpAscii);
+
+  const hashGitEntry = (rel) => {
+    const lsRes = spawnSync("git", ["-C", repoRoot, "ls-tree", "-z", commitSha, "--", rel], {
+      shell: false,
+      windowsHide: true,
+      encoding: "utf8",
+    });
+    const line = lsRes.status === 0 ? String(lsRes.stdout || "").split("\0").find(Boolean) : "";
+    if (!line) return { path: rel, kind: "deleted" };
+    const mode = line.slice(0, 6);
+    const blobRes = spawnSync("git", ["-C", repoRoot, "show", `${commitSha}:${rel}`], {
+      shell: false,
+      windowsHide: true,
+      encoding: null,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (blobRes.status !== 0) return { path: rel, kind: "deleted" };
+    const buf = Buffer.isBuffer(blobRes.stdout) ? blobRes.stdout : Buffer.from(blobRes.stdout || "");
+    if (mode === "120000") {
+      return { path: rel, kind: "symlink", target: buf.toString("utf8") };
+    }
+    return { path: rel, kind: "file", sha256: createHash("sha256").update(buf).digest("hex") };
+  };
+
+  const fileHashes = changedFiles.map(hashGitEntry);
+  const sortedContracts = [...(m.contracts || [])].sort((a, b) => cmpAscii(a.path, b.path));
+  const contractHashes = sortedContracts.map((c) => {
+    const entry = hashGitEntry(c.path);
+    if (entry.kind === "deleted") return { path: c.path, status: "missing" };
+    if (entry.kind === "symlink") return { path: c.path, status: "symlink" };
+    return { path: c.path, sha256: entry.sha256 };
+  });
+
+  return sha256Text(
+    JSON.stringify({
+      freezeCommit: m.freezeCommit,
+      files: fileHashes,
+      contracts: contractHashes,
+    }),
+  );
+}
+
+/**
+ * Inspect changed + untracked files against freezeCommit, enforce contract immutability,
+ * ownedGlobs + ownedRegions containment (BOTH before and after verifyCmd), untracked artifact filtering,
+ * verifyCmd via compute.mjs (supporting sync and Promise returns without dropping promises),
+ * and fail-closed ratchet evaluation.
+ */
+export function auditAndVerifyLane(
+  store,
+  missionId,
+  laneId,
+  {
+    runCmd = true,
+    timeoutMs = 120_000,
+    waitMs = undefined,
+    useAipc = false,
+    offload = undefined,
+    ownedRegions = undefined,
+    ignoreUntrackedGlobs = undefined,
+    readOnlyMounts = undefined,
+    ratchet = undefined,
+    expectedNonce = null,
+    runner = null,
+    aipcScript = undefined,
+    devinBridge = undefined,
+    lockDir = undefined,
+  } = {},
+) {
+  const m = store.requireMission(missionId);
+  assertMutableRealMission(m);
+  const lane = m.lanes.find((l) => l.id === laneId);
+  if (!lane) {
+    const err = new Error(`Unknown lane "${laneId}" in mission "${m.id}".`);
+    err.status = 404;
+    throw err;
+  }
+  if (!m.freezeCommit) throw new Error(`Mission "${m.id}" has no freezeCommit.`);
+
+  const targetDir = lane.worktreePath && existsSync(lane.worktreePath) ? lane.worktreePath : m.repoRoot;
+  const auditOpts = { ownedRegions, readOnlyMounts, ignoreUntrackedGlobs };
+  const effectiveRatchet = ratchet ?? lane.ratchet ?? null;
+
+  const captureSnapshots = (audit) => {
+    let diffSnapshot = null;
+    try {
+      diffSnapshot = collectLaneDiff({ mission: m, lane, targetDir });
+    } catch {}
+    const dirtySnapshot = parseDirtyPorcelain(tryGit(targetDir, ["status", "--porcelain"]), lane, m.contracts);
+    const commitsSnapshot = parseGitLog(tryGit(targetDir, ["log", "-n", "8", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI"]));
+    const buildInspectionSnapshot = (status, scopeOk, result) => ({
+      schemaVersion: SCHEMA_VERSION,
+      ok: true,
+      missionId: m.id,
+      laneId: lane.id,
+      title: lane.title,
+      status,
+      source: "receipt",
+      synthetic: false,
+      branch: lane.branchName || lane.branch || null,
+      worktreePath: lane.worktreePath || null,
+      exists: Boolean(lane.worktreePath && existsSync(lane.worktreePath)),
+      freezeCommit: m.freezeCommit || null,
+      headSha: audit.headSha,
+      dirtyFiles: dirtySnapshot,
+      recentCommits: commitsSnapshot,
+      contracts: diffSnapshot?.contracts || [],
+      lastVerify: result,
+      scopeOk,
+      ownedGlobs: lane.ownedGlobs,
+      verifyCmd: lane.verifyCmd,
+      offload: lane.offload,
+      worker: lane.worker,
+      verifier: lane.verifier,
+      telemetry: {
+        model: lane.worker?.model ?? null,
+        harness: lane.worker?.harness ?? null,
+        headSha: audit.headSha,
+        durationMs: result.durationMs ?? null,
+        filesChanged: audit.changedFiles,
+      },
+    });
+    return { diffSnapshot, buildInspectionSnapshot };
+  };
+
+  const preAudit = computeLaneVerificationSnapshot(m, lane, targetDir, auditOpts);
+
+  if (preAudit.tamperedContracts.length > 0 || preAudit.outOfScopeFiles.length > 0) {
+    const { diffSnapshot, buildInspectionSnapshot } = captureSnapshots(preAudit);
     const violation =
-      tamperedContracts.length > 0
-        ? `CONTRACT_TAMPERED: ${tamperedContracts.map((t) => t.path).join(", ")}`
-        : regionViolations.length > 0
-          ? `SCOPE_VIOLATION: ${regionViolations.map((rv) => `${rv.path} (${rv.error})`).join("; ")}`
-          : `SCOPE_VIOLATION: ${outOfScopeFiles.join(", ")}`;
+      preAudit.tamperedContracts.length > 0
+        ? `CONTRACT_TAMPERED: ${preAudit.tamperedContracts.map((t) => t.path).join(", ")}`
+        : preAudit.regionViolations.length > 0
+          ? `SCOPE_VIOLATION: ${preAudit.regionViolations.map((rv) => `${rv.path} (${rv.error})`).join("; ")}`
+          : `SCOPE_VIOLATION: ${preAudit.outOfScopeFiles.join(", ")}`;
     const result = {
       ok: false,
       scopeOk: false,
       violation,
-      tamperedContracts,
-      outOfScopeFiles,
-      ...(regionViolations.length > 0 ? { regionViolations } : {}),
-      changedFiles,
-      ignoredUntrackedFiles,
-      headSha,
+      tamperedContracts: preAudit.tamperedContracts,
+      outOfScopeFiles: preAudit.outOfScopeFiles,
+      ...(preAudit.regionViolations.length > 0 ? { regionViolations: preAudit.regionViolations } : {}),
+      changedFiles: preAudit.changedFiles,
+      ignoredUntrackedFiles: preAudit.ignoredUntrackedFiles,
+      headSha: preAudit.headSha,
       exitCode: null,
       machine: "none",
       ranCommand: false,
@@ -795,7 +1007,7 @@ export function auditAndVerifyLane(
       diff: diffSnapshot,
       inspection: buildInspectionSnapshot("failed", false, result),
       contracts: diffSnapshot?.contracts,
-      telemetry: { headSha, filesChanged: changedFiles },
+      telemetry: { headSha: preAudit.headSha, filesChanged: preAudit.changedFiles },
     });
     const updatedLane = mission.lanes.find((l) => l.id === laneId);
     return { result: updatedLane?.lastVerify || result, mission };
@@ -803,12 +1015,13 @@ export function auditAndVerifyLane(
 
   // 3. Execute verification command if requested.
   if (!runCmd) {
+    const { diffSnapshot, buildInspectionSnapshot } = captureSnapshots(preAudit);
     const result = {
       ok: true,
       scopeOk: true,
-      changedFiles,
-      ignoredUntrackedFiles,
-      headSha,
+      changedFiles: preAudit.changedFiles,
+      ignoredUntrackedFiles: preAudit.ignoredUntrackedFiles,
+      headSha: preAudit.headSha,
       exitCode: 0,
       machine: "audit-only",
       ranCommand: false,
@@ -820,7 +1033,7 @@ export function auditAndVerifyLane(
       diff: diffSnapshot,
       inspection: buildInspectionSnapshot("scope_ok", true, result),
       contracts: diffSnapshot?.contracts,
-      telemetry: { headSha, filesChanged: changedFiles },
+      telemetry: { headSha: preAudit.headSha, filesChanged: preAudit.changedFiles },
     });
     const updatedLane = mission.lanes.find((l) => l.id === laneId);
     return { result: updatedLane?.lastVerify || result, mission };
@@ -833,6 +1046,7 @@ export function auditAndVerifyLane(
     cwd: targetDir,
     offload: effectiveOffload,
     timeoutMs,
+    waitMs,
     env: scratchEnv,
     runner,
     aipcScript,
@@ -840,74 +1054,123 @@ export function auditAndVerifyLane(
     lockDir,
   });
 
-  let ratchetResult = null;
-  let ok = execRes.exitCode === 0;
-  let violation = execRes.exitCode === 0 ? null : `VERIFY_CMD_FAILED (exit ${execRes.exitCode})`;
+  const finalize = (resolvedExecRes) => {
+    // 4. Post-verifyCmd audit: catch frozen contract tampering, scope escapes, region escapes,
+    //    or worktree/git state mutations performed DURING verifyCmd execution.
+    const postAudit = computeLaneVerificationSnapshot(m, lane, targetDir, auditOpts);
+    const { diffSnapshot, buildInspectionSnapshot } = captureSnapshots(postAudit);
 
-  if (effectiveRatchet) {
-    ratchetResult = evaluateRatchet(effectiveRatchet, {
-      stdout: execRes.stdout,
-      exitCode: execRes.exitCode,
-      expectedNonce,
-      deferHoldoutEvaluation: true,
-    });
-    if (!ratchetResult.ok) {
-      ok = false;
-      if (execRes.exitCode === 0) {
-        violation = ratchetResult.violation || ratchetResult.violations.join("; ") || "METRIC_REGRESSION: ratchet failed";
-      } else {
-        violation = `${violation}; ${ratchetResult.violation || "ratchet failed"}`;
+    let ratchetResult = null;
+    let ok = resolvedExecRes.exitCode === 0;
+    let scopeOk = true;
+    const violations = [];
+
+    if (resolvedExecRes.exitCode !== 0) {
+      violations.push(`VERIFY_CMD_FAILED (exit ${resolvedExecRes.exitCode})`);
+    }
+
+    if (effectiveRatchet) {
+      ratchetResult = evaluateRatchet(effectiveRatchet, {
+        stdout: resolvedExecRes.stdout,
+        exitCode: resolvedExecRes.exitCode,
+        expectedNonce,
+        deferHoldoutEvaluation: true,
+      });
+      if (!ratchetResult.ok) {
+        ok = false;
+        violations.push(ratchetResult.violation || ratchetResult.violations.join("; ") || "METRIC_REGRESSION: ratchet failed");
       }
     }
-  }
 
-  const status = ok ? "verified" : "failed";
-  const result = {
-    ok,
-    scopeOk: true,
-    changedFiles,
-    ignoredUntrackedFiles,
-    headSha,
-    cmd: lane.verifyCmd,
-    exitCode: execRes.exitCode,
-    durationMs: execRes.durationMs,
-    machine: execRes.machine,
-    stdoutTail: execRes.stdoutTail,
-    stderrTail: execRes.stderrTail,
-    violation,
-    ...(ratchetResult ? { ratchet: ratchetResult } : {}),
-    ranCommand: true,
+    if (postAudit.tamperedContracts.length > 0) {
+      ok = false;
+      scopeOk = false;
+      violations.push(
+        `CONTRACT_TAMPERED: ${postAudit.tamperedContracts.map((t) => t.path).join(", ")} (mutated during verifyCmd)`,
+      );
+    }
+    if (postAudit.outOfScopeFiles.length > 0) {
+      ok = false;
+      scopeOk = false;
+      violations.push(
+        postAudit.regionViolations.length > 0
+          ? `SCOPE_VIOLATION: ${postAudit.regionViolations.map((rv) => `${rv.path} (${rv.error})`).join("; ")} (mutated during verifyCmd)`
+          : `SCOPE_VIOLATION: ${postAudit.outOfScopeFiles.join(", ")} (mutated during verifyCmd)`,
+      );
+    }
+    if (postAudit.stateSha256 !== preAudit.stateSha256) {
+      ok = false;
+      if (postAudit.tamperedContracts.length === 0 && postAudit.outOfScopeFiles.length === 0) {
+        violations.push(
+          `VERIFY_MUTATED_WORKTREE: verifyCmd mutated lane "${lane.id}" worktree or git state during verification`,
+        );
+      }
+    }
+
+    const violation = violations.length > 0 ? violations.join("; ") : null;
+    const status = ok ? "verified" : "failed";
+    const result = {
+      ok,
+      scopeOk,
+      changedFiles: postAudit.changedFiles,
+      ignoredUntrackedFiles: postAudit.ignoredUntrackedFiles,
+      headSha: postAudit.headSha,
+      cmd: lane.verifyCmd,
+      exitCode: resolvedExecRes.exitCode,
+      durationMs: resolvedExecRes.durationMs,
+      machine: resolvedExecRes.machine,
+      stdoutTail: resolvedExecRes.stdoutTail,
+      stderrTail: resolvedExecRes.stderrTail,
+      violation,
+      ...(postAudit.tamperedContracts.length > 0 ? { tamperedContracts: postAudit.tamperedContracts } : {}),
+      ...(postAudit.outOfScopeFiles.length > 0 ? { outOfScopeFiles: postAudit.outOfScopeFiles } : {}),
+      ...(postAudit.regionViolations.length > 0 ? { regionViolations: postAudit.regionViolations } : {}),
+      ...(ratchetResult ? { ratchet: ratchetResult } : {}),
+      ...(ok
+        ? {
+            verifiedFreezeCommit: m.freezeCommit,
+            verifiedHeadSha: postAudit.headSha,
+            verifiedTreeSha256: postAudit.treeSha256,
+            verifiedStateSha256: postAudit.stateSha256,
+            hasUncommittedChanges: postAudit.hasUncommittedChanges,
+          }
+        : {}),
+      ranCommand: true,
+    };
+
+    const mission = store.recordLaneVerification(m.id, laneId, {
+      status,
+      scopeOk,
+      result,
+      diff: diffSnapshot,
+      inspection: buildInspectionSnapshot(status, scopeOk, result),
+      contracts: diffSnapshot?.contracts,
+      telemetry: { headSha: postAudit.headSha, durationMs: resolvedExecRes.durationMs, filesChanged: postAudit.changedFiles },
+    });
+
+    if (ratchetResult) {
+      store.recordEvent(
+        m.id,
+        "verifier",
+        "ratchet_evaluated",
+        {
+          laneId: lane.id,
+          status,
+          ok: ratchetResult.ok,
+          metrics: ratchetResult.metrics,
+          deltas: ratchetResult.deltas,
+          violations: ratchetResult.violations,
+        },
+        { laneId: lane.id, metrics: ratchetResult.metrics },
+      );
+    }
+
+    const latestMission = store.getMission(m.id) || mission;
+    const updatedLane = latestMission?.lanes.find((l) => l.id === laneId);
+    return { result: updatedLane?.lastVerify || result, mission: latestMission };
   };
 
-  const mission = store.recordLaneVerification(m.id, laneId, {
-    status,
-    scopeOk: true,
-    result,
-    diff: diffSnapshot,
-    inspection: buildInspectionSnapshot(status, true, result),
-    contracts: diffSnapshot?.contracts,
-    telemetry: { headSha, durationMs: execRes.durationMs, filesChanged: changedFiles },
-  });
-
-  if (ratchetResult) {
-    store.recordEvent(
-      m.id,
-      "verifier",
-      "ratchet_evaluated",
-      {
-        laneId: lane.id,
-        status,
-        ok: ratchetResult.ok,
-        metrics: ratchetResult.metrics,
-        deltas: ratchetResult.deltas,
-        violations: ratchetResult.violations,
-      },
-      { laneId: lane.id, metrics: ratchetResult.metrics },
-    );
-  }
-
-  const updatedLane = store.getMission(m.id)?.lanes.find((l) => l.id === laneId);
-  return { result: updatedLane?.lastVerify || result, mission: store.getMission(m.id) };
+  return isThenable(execRes) ? execRes.then(finalize) : finalize(execRes);
 }
 
 export function runCommandChecked(
@@ -915,6 +1178,7 @@ export function runCommandChecked(
   {
     cwd,
     timeoutMs = 120_000,
+    waitMs = undefined,
     useAipc = false,
     offload = undefined,
     env = {},
@@ -929,21 +1193,23 @@ export function runCommandChecked(
     cwd,
     offload: effectiveOffload,
     timeoutMs,
+    waitMs,
     env,
     runner,
     aipcScript,
     devinBridge,
     lockDir,
   });
-  return {
-    exitCode: res.exitCode,
-    durationMs: res.durationMs,
-    machine: res.machine,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    stdoutTail: res.stdoutTail,
-    stderrTail: res.stderrTail,
-  };
+  const format = (resolved) => ({
+    exitCode: resolved.exitCode,
+    durationMs: resolved.durationMs,
+    machine: resolved.machine,
+    stdout: resolved.stdout,
+    stderr: resolved.stderr,
+    stdoutTail: resolved.stdoutTail,
+    stderrTail: resolved.stderrTail,
+  });
+  return isThenable(res) ? res.then(format) : format(res);
 }
 
 export function runMissionGate(
@@ -952,6 +1218,7 @@ export function runMissionGate(
   gateId,
   {
     timeoutMs = 180_000,
+    waitMs = undefined,
     cleanupAfterPass = false,
     cwd = null,
     ratchet = undefined,
@@ -979,6 +1246,7 @@ export function runMissionGate(
     cwd: targetCwd,
     offload: effectiveOffload,
     timeoutMs,
+    waitMs,
     env: scratchEnv,
     runner,
     aipcScript,
@@ -986,54 +1254,60 @@ export function runMissionGate(
     lockDir,
   });
 
-  const effectiveRatchet = ratchet ?? gate.ratchet ?? null;
-  let ratchetResult = null;
-  let ok = execRes.exitCode === 0;
-  let violation = ok ? null : `GATE_CMD_FAILED (exit ${execRes.exitCode})`;
+  const finalize = (resolvedExecRes) => {
+    const effectiveRatchet = ratchet ?? gate.ratchet ?? null;
+    let ratchetResult = null;
+    let ok = resolvedExecRes.exitCode === 0;
+    let violation = ok ? null : `GATE_CMD_FAILED (exit ${resolvedExecRes.exitCode})`;
 
-  if (effectiveRatchet) {
-    ratchetResult = evaluateRatchet(effectiveRatchet, {
-      stdout: execRes.stdout,
-      exitCode: execRes.exitCode,
-      expectedNonce,
-      deferHoldoutEvaluation: true,
-    });
-    if (!ratchetResult.ok) {
-      ok = false;
-      violation = execRes.exitCode === 0
-        ? (ratchetResult.violation || "METRIC_REGRESSION: gate ratchet failed")
-        : `${violation}; ${ratchetResult.violation || "gate ratchet failed"}`;
+    if (effectiveRatchet) {
+      ratchetResult = evaluateRatchet(effectiveRatchet, {
+        stdout: resolvedExecRes.stdout,
+        exitCode: resolvedExecRes.exitCode,
+        expectedNonce,
+        deferHoldoutEvaluation: true,
+      });
+      if (!ratchetResult.ok) {
+        ok = false;
+        violation =
+          resolvedExecRes.exitCode === 0
+            ? (ratchetResult.violation || "METRIC_REGRESSION: gate ratchet failed")
+            : `${violation}; ${ratchetResult.violation || "gate ratchet failed"}`;
+      }
     }
-  }
 
-  const status = ok ? "passed" : "failed";
-  const cleanupSkippedReason = cleanupAfterPass ? "unintegrated_gate_only" : undefined;
-  const result = {
-    exitCode: execRes.exitCode,
-    durationMs: execRes.durationMs,
-    machine: execRes.machine,
-    stdoutTail: execRes.stdoutTail,
-    stderrTail: execRes.stderrTail,
-    ok,
-    unintegrated: true,
-    cmd: gate.cmd,
-    ...(violation ? { violation } : {}),
-    ...(ratchetResult ? { ratchet: ratchetResult } : {}),
-    ...(cleanupSkippedReason ? { cleanupSkippedReason } : {}),
-  };
-  let mission = store.recordGateResult(m.id, gateId, { status, result });
+    const status = ok ? "passed" : "failed";
+    const cleanupSkippedReason = cleanupAfterPass ? "unintegrated_gate_only" : undefined;
+    const result = {
+      exitCode: resolvedExecRes.exitCode,
+      durationMs: resolvedExecRes.durationMs,
+      machine: resolvedExecRes.machine,
+      stdoutTail: resolvedExecRes.stdoutTail,
+      stderrTail: resolvedExecRes.stderrTail,
+      ok,
+      unintegrated: true,
+      cmd: gate.cmd,
+      ...(violation ? { violation } : {}),
+      ...(ratchetResult ? { ratchet: ratchetResult } : {}),
+      ...(cleanupSkippedReason ? { cleanupSkippedReason } : {}),
+    };
+    let mission = store.recordGateResult(m.id, gateId, { status, result });
 
-  // Unintegrated gate execution is diagnostic only: never mark the mission completed,
-  // never delete lane worktrees here, and never reopen an already-completed mission or
-  // regress state on optional gate failures.
-  if (!ok && m.state !== "completed" && gate.required !== false) {
-    mission = store.setMissionState(m.id, "verifying", { failedGate: gateId });
-  }
-  return {
-    result,
-    mission,
-    ...(cleanupSkippedReason ? { cleanupSkippedReason } : {}),
+    // Unintegrated gate execution is diagnostic only: never mark the mission completed,
+    // never delete lane worktrees here, and never reopen an already-completed mission or
+    // regress state on optional gate failures.
+    const latestState = mission?.state ?? store.getMission(m.id)?.state ?? m.state;
+    if (!ok && latestState !== "completed" && gate.required !== false) {
+      mission = store.setMissionState(m.id, "verifying", { failedGate: gateId });
+    }
+    return {
+      result,
+      mission,
+      ...(cleanupSkippedReason ? { cleanupSkippedReason } : {}),
+    };
   };
+
+  return isThenable(execRes) ? execRes.then(finalize) : finalize(execRes);
 }
 
 export function cleanupWorktrees(store, missionId) {

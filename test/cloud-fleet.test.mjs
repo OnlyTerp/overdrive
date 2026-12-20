@@ -20,6 +20,7 @@ import {
   DEFAULT_CLAUDE_CLOUD_CAPS,
   archiveDevinSandbox,
   claimSingleAttemptKey,
+  detectRepoUrlCredentials,
   dispatchCloudWorker,
   execInDevinSandbox,
   ingestCloudArtifact,
@@ -27,6 +28,7 @@ import {
   redactSecrets,
   scanForSecrets,
   spawnDevinSandbox,
+  stripRepoUrlCredentials,
 } from "../src/cloud-fleet.mjs";
 import { createToolHandler } from "../src/mcp.mjs";
 import {
@@ -592,7 +594,7 @@ describe("adhd-bridge: planPodTournament", () => {
     assert.ok(mega.pass2Apex);
     assert.equal(mega.pass2Apex.judgeCount, 4);
     assert.equal(mega.pass2Apex.configuration.thinkers.length, 4);
-    assert.equal(mega.pass2Apex.seedMode, "contextFile");
+    assert.equal(mega.pass2Apex.seedMode, "context");
     assert.equal(mega.pass2Apex.contextFiles.length, mega.pass1Pods.length);
     assert.deepEqual(mega.pass2Apex.requiredOutputKeys, [
       "sharedContracts",
@@ -2022,5 +2024,192 @@ describe("Wave 3 P1 Hardening: routing quota cap, per-account isolation, brief s
     writeFileSync(path.join(draftsWt, "..drafts", "note.txt"), "ordinary dir\n", "utf8");
     const draftsBranchOut = ingestCloudArtifact(store, draftsLane.id, "drafts", { branchRef: "cloud/w4-clean-branch" });
     assert.equal(draftsBranchOut.ok, true);
+  });
+
+  it("96662137: blocks/strips remote URL credentials, streams secret scans past 1 MiB across chunk boundaries, locks initial dispatches against forceRetry, and prevents dual-key partial lock corruption", () => {
+    const repo = initTempGitRepo();
+    const dataDir = makeTempDir("w5-cloud-data");
+    const store = new OverdriveStore(dataDir);
+    cleanupFns.push(() => store.close());
+
+    const m = store.createMission({ title: "Wave 5 Cloud Hardening", goal: "Credentials, streaming scan, two-phase locks", repoRoot: repo });
+    assert.notEqual(m.id, m.slug, "dual-key ledger test requires distinct mission.id and mission.slug");
+    store.planMission(m.id, {
+      sharedContracts: [{ path: "src/contracts.mjs" }],
+      lanes: [{ id: "cloud-a", ownedGlobs: ["src/core/**"], offload: "cloud-agent", verifyCmd: "node -v" }],
+    });
+
+    // 1. Repo URL credential detection & stripping (explicit repo + git origin URL)
+    assert.ok(detectRepoUrlCredentials("https://alice:supersecret@github.com/OnlyTerp/overdrive.git").length > 0);
+    assert.ok(detectRepoUrlCredentials("https://ghp_123456789012345678901234567890@github.com/OnlyTerp/overdrive.git").length > 0);
+    assert.ok(detectRepoUrlCredentials("ssh://deploy:topsecret@github.com/OnlyTerp/overdrive.git").length > 0);
+    assert.ok(detectRepoUrlCredentials("user:secretpass@github.com:OnlyTerp/overdrive.git").length > 0);
+    assert.deepEqual(detectRepoUrlCredentials("https://github.com/OnlyTerp/overdrive.git"), []);
+    assert.deepEqual(detectRepoUrlCredentials("git@github.com:OnlyTerp/overdrive.git"), []);
+    assert.deepEqual(detectRepoUrlCredentials("ssh://git@github.com/OnlyTerp/overdrive.git"), []);
+
+    assert.equal(stripRepoUrlCredentials("https://alice:supersecret@github.com/OnlyTerp/overdrive.git"), "https://github.com/OnlyTerp/overdrive.git");
+    assert.equal(stripRepoUrlCredentials("ssh://deploy:topsecret@github.com/OnlyTerp/overdrive.git"), "ssh://deploy@github.com/OnlyTerp/overdrive.git");
+    assert.equal(stripRepoUrlCredentials("user:secretpass@github.com:OnlyTerp/overdrive.git"), "user@github.com:OnlyTerp/overdrive.git");
+
+    const credLedgerDir = makeTempDir("w5-cred-ledger");
+    // Explicit credential-bearing repo URL MUST fail closed when redactSecrets is false (even in dryRun!)
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "cloud-a", {
+          provider: "codex-cloud",
+          prompt: "Implement feature",
+          repo: "https://oauth2:secretpass123@github.com/OnlyTerp/overdrive.git",
+          dryRun: true,
+          ledgerDir: credLedgerDir,
+        }),
+      (err) => err?.code === "CLOUD_SECRET_REDACTION_BLOCKED",
+    );
+    // With redactSecrets: true, credentials MUST be stripped before preview/dispatch
+    const strippedExplicit = dispatchCloudWorker(store, m.id, "cloud-a", {
+      provider: "codex-cloud",
+      prompt: "Implement feature",
+      repo: "https://oauth2:secretpass123@github.com/OnlyTerp/overdrive.git",
+      redactSecrets: true,
+      dryRun: true,
+      ledgerDir: credLedgerDir,
+    });
+    assert.equal(strippedExplicit.repo, "https://github.com/OnlyTerp/overdrive.git");
+    assert.equal(JSON.stringify(strippedExplicit.commandPreview).includes("secretpass123"), false);
+
+    // Embedded credentials in git origin remote URL MUST ALSO be blocked by default and stripped when redactSecrets: true!
+    runGit(repo, "remote", "add", "origin", "https://botuser:ghp_123456789012345678901234567890@github.com/OnlyTerp/overdrive.git");
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "cloud-a", {
+          provider: "devin-vm",
+          prompt: "Inspect repo",
+          command: "echo ok",
+          dryRun: true,
+          ledgerDir: credLedgerDir,
+        }),
+      (err) => err?.code === "CLOUD_SECRET_REDACTION_BLOCKED",
+    );
+    const strippedOrigin = dispatchCloudWorker(store, m.id, "cloud-a", {
+      provider: "devin-vm",
+      prompt: "Inspect repo",
+      command: "echo ok",
+      redactSecrets: true,
+      dryRun: true,
+      ledgerDir: credLedgerDir,
+    });
+    assert.equal(strippedOrigin.repo, "https://github.com/OnlyTerp/overdrive.git");
+    assert.equal(JSON.stringify(strippedOrigin.commandPreview).includes("ghp_1234567890"), false);
+
+    // Safe SSH / HTTPS remotes pass without redactSecrets!
+    runGit(repo, "remote", "set-url", "origin", "git@github.com:OnlyTerp/overdrive.git");
+    const safeOriginOut = dispatchCloudWorker(store, m.id, "cloud-a", {
+      provider: "devin-vm",
+      prompt: "Inspect repo",
+      command: "echo ok",
+      dryRun: true,
+      ledgerDir: credLedgerDir,
+    });
+    assert.equal(safeOriginOut.ok, true);
+    assert.equal(safeOriginOut.repo, "git@github.com:OnlyTerp/overdrive.git");
+
+    // 2. Attached files > 1 MiB: secret placed past 1 MiB AND secret straddling 256 KiB chunk boundary MUST be detected!
+    const attachDir = makeTempDir("w5-large-attach");
+    const largePast1MiB = path.join(attachDir, "large-tail.txt");
+    const pad1200KiB = "A".repeat(1200 * 1024);
+    writeFileSync(largePast1MiB, `${pad1200KiB}\nTOKEN=ghp_999999999988888888887777777777\n`, "utf8");
+    const tailHits = scanForSecrets("clean prompt", [largePast1MiB]);
+    assert.ok(tailHits.some((h) => h.includes("github_token")), `expected secret past 1 MiB to be caught, got ${JSON.stringify(tailHits)}`);
+    assert.throws(
+      () =>
+        dispatchCloudWorker(store, m.id, "cloud-a", {
+          provider: "codex-cloud",
+          prompt: "Clean prompt",
+          attachFiles: [largePast1MiB],
+          dryRun: true,
+          ledgerDir: credLedgerDir,
+        }),
+      (err) => err?.code === "CLOUD_SECRET_REDACTION_BLOCKED",
+    );
+
+    const straddleFile = path.join(attachDir, "boundary-straddle.txt");
+    const padBoundary = "B".repeat(256 * 1024 - 10);
+    writeFileSync(straddleFile, `${padBoundary}\nsk-proj-BOUNDARY1234567890XYZ\n`, "utf8");
+    const boundaryHits = scanForSecrets("clean prompt", [straddleFile]);
+    assert.ok(boundaryHits.some((h) => h.includes("api_key_sk")), `expected chunk-boundary secret to be caught, got ${JSON.stringify(boundaryHits)}`);
+
+    // 3. Initial dispatch (forceRetry: false) MUST hold .lock across provider spawn, blocking racing forceRetry: true!
+    const initLockDir = makeTempDir("w5-init-lock");
+    let forceRetryBlockedDuringInitial = false;
+    let claimForceRetryBlockedDuringInitial = false;
+    const initOut = dispatchCloudWorker(store, m.id, "cloud-a", {
+      provider: "codex-cloud",
+      prompt: "Initial dispatch",
+      ledgerDir: initLockDir,
+      runner: () => {
+        const lockFiles = readdirSync(initLockDir).filter((f) => f.endsWith(".lock"));
+        assert.equal(lockFiles.length, 2, "initial dual-key dispatch must hold .lock files for BOTH missionId and missionSlug");
+        try {
+          claimSingleAttemptKey(m.id, "cloud-a", "codex-cloud", initLockDir, { forceRetry: true });
+        } catch (err) {
+          if (err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED" && /force_retry_locked/.test(err.message)) {
+            claimForceRetryBlockedDuringInitial = true;
+          }
+        }
+        try {
+          dispatchCloudWorker(store, m.id, "cloud-a", {
+            provider: "codex-cloud",
+            prompt: "Racing forceRetry during initial spawn",
+            ledgerDir: initLockDir,
+            forceRetry: true,
+            runner: () => {
+              throw new Error("racing forceRetry runner MUST NEVER execute");
+            },
+          });
+        } catch (err) {
+          if (err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED" && /force_retry_locked/.test(err.message)) {
+            forceRetryBlockedDuringInitial = true;
+          }
+        }
+        return { status: 0, stdout: JSON.stringify({ id: "g-w5-init", status: "spawned" }) };
+      },
+    });
+    assert.equal(initOut.ok, true);
+    assert.equal(claimForceRetryBlockedDuringInitial, true);
+    assert.equal(forceRetryBlockedDuringInitial, true);
+    assert.deepEqual(readdirSync(initLockDir).filter((f) => f.endsWith(".lock")), [], "all .lock files must be cleaned up after initial dispatch");
+
+    // 4. Partial lock failure on dual-key mission MUST NOT corrupt the first ledger JSON file!
+    const jsonFiles = readdirSync(initLockDir)
+      .filter((f) => f.endsWith(".json"))
+      .sort()
+      .map((f) => path.join(initLockDir, f));
+    assert.equal(jsonFiles.length, 2);
+    const beforeKey0 = readFileSync(jsonFiles[0], "utf8");
+    const beforeKey1 = readFileSync(jsonFiles[1], "utf8");
+    // Hold live lock ONLY on the SECOND sorted key so Phase 1 acquires key0.lock then hits EEXIST on key1.lock!
+    const secondLockPath = `${jsonFiles[1]}.lock`;
+    writeFileSync(secondLockPath, JSON.stringify({ pid: process.pid, key: "busy-second-key", token: "other-owner" }), "utf8");
+    try {
+      assert.throws(
+        () =>
+          dispatchCloudWorker(store, m.id, "cloud-a", {
+            provider: "codex-cloud",
+            prompt: "Partial-lock forceRetry",
+            ledgerDir: initLockDir,
+            forceRetry: true,
+            runner: () => {
+              throw new Error("partial-lock runner must NEVER execute");
+            },
+          }),
+        (err) => err?.code === "CLOUD_SPAWN_ALREADY_ATTEMPTED" && /force_retry_locked/.test(err.message),
+      );
+      // Key 0 JSON and Key 1 JSON MUST be byte-for-byte intact AND key 0 .lock MUST have been released!
+      assert.equal(readFileSync(jsonFiles[0], "utf8"), beforeKey0, "first dual-key ledger JSON must NOT be overwritten on partial lock failure");
+      assert.equal(readFileSync(jsonFiles[1], "utf8"), beforeKey1);
+      assert.equal(existsSync(`${jsonFiles[0]}.lock`), false, "first acquired .lock must be released on second-key failure");
+    } finally {
+      rmSync(secondLockPath, { force: true });
+    }
   });
 });

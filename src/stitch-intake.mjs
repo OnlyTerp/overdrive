@@ -313,6 +313,7 @@ function buildWorkspaceIndex(pulseData, manifestData) {
   const bySlug = new Map();
   const byId = new Map();
   const byRepo = new Map();
+  const byRepoAll = new Map();
 
   const register = (raw, sourceKind) => {
     if (!raw || typeof raw !== "object") return;
@@ -324,6 +325,7 @@ function buildWorkspaceIndex(pulseData, manifestData) {
       workspaceId: id,
       displayName: String(raw.displayName || raw.display_name || slug),
       repos: [],
+      manifestRepos: [],
       autonomy: null,
       manifestAutonomy: null,
       pulseAutonomy: null,
@@ -336,15 +338,22 @@ function buildWorkspaceIndex(pulseData, manifestData) {
     };
     if (id && !existing.workspaceId) existing.workspaceId = id;
     const repos = Array.isArray(raw.repos) ? raw.repos.map((r) => String(r).trim()).filter(Boolean) : [];
-    for (const r of repos) {
-      if (!existing.repos.includes(r)) existing.repos.push(r);
-    }
     if (sourceKind === "manifest") {
+      for (const r of repos) {
+        if (!existing.manifestRepos.includes(r)) existing.manifestRepos.push(r);
+        if (!existing.repos.includes(r)) existing.repos.push(r);
+      }
       existing.manifestEntry = raw;
       existing.manifestAutonomy = raw.autonomyLevel || raw.autonomy || existing.manifestAutonomy;
       existing.customSkillId = raw.customSkillId || existing.customSkillId;
       if (raw.notes) existing.notes = raw.notes;
     } else {
+      // Never allow an untrusted pulse payload to expand a workspace's manifest-declared repo ownership.
+      if (existing.manifestRepos.length === 0) {
+        for (const r of repos) {
+          if (!existing.repos.includes(r)) existing.repos.push(r);
+        }
+      }
       existing.pulseEntry = raw;
       existing.pulseAutonomy = raw.autonomy || raw.autonomyLevel || existing.pulseAutonomy;
       if (!existing.customSkillId && Array.isArray(raw.custom_skills) && raw.custom_skills[0]) {
@@ -360,7 +369,13 @@ function buildWorkspaceIndex(pulseData, manifestData) {
     }
     bySlug.set(slug, existing);
     if (existing.workspaceId) byId.set(existing.workspaceId, existing);
-    for (const r of existing.repos) byRepo.set(r.toLowerCase(), existing);
+    const ownedRepos = existing.manifestRepos.length > 0 ? existing.manifestRepos : existing.repos;
+    for (const r of ownedRepos) {
+      const key = r.toLowerCase();
+      if (!byRepo.has(key)) byRepo.set(key, existing);
+      if (!byRepoAll.has(key)) byRepoAll.set(key, []);
+      if (!byRepoAll.get(key).includes(existing)) byRepoAll.get(key).push(existing);
+    }
   };
 
   for (const w of Array.isArray(manifestData?.workspaces) ? manifestData.workspaces : []) {
@@ -369,7 +384,7 @@ function buildWorkspaceIndex(pulseData, manifestData) {
   for (const w of Array.isArray(pulseData?.workspaces) ? pulseData.workspaces : []) {
     register(w, "pulse");
   }
-  return { bySlug, byId, byRepo };
+  return { bySlug, byId, byRepo, byRepoAll };
 }
 
 function loadBossFightRecords({ bossFightsDir = null, bossFights = null } = {}) {
@@ -453,22 +468,86 @@ function touchesProtectedPaths(ownedGlobs = []) {
 
 function resolveWorkspaceForRecord(rec, wsIndex) {
   const explicitSlug = rec.workspaceSlug || rec.workspace || rec.slug || null;
-  if (explicitSlug && wsIndex.bySlug.has(String(explicitSlug).trim())) {
-    return wsIndex.bySlug.get(String(explicitSlug).trim());
-  }
+  const slugKey = explicitSlug ? String(explicitSlug).trim() : null;
+  const wsBySlug = slugKey && wsIndex.bySlug.has(slugKey) ? wsIndex.bySlug.get(slugKey) : null;
+
   const explicitId =
     rec.workspaceId ||
     rec.workspace_id ||
     extractWorkspaceUuidFromResourceName(rec.name) ||
     (Array.isArray(rec.goals) ? extractWorkspaceUuidFromResourceName(rec.goals[0]) : null) ||
     (Array.isArray(rec.priorities) ? extractWorkspaceUuidFromResourceName(rec.priorities[0]) : null);
-  if (explicitId && wsIndex.byId.has(explicitId)) {
-    return wsIndex.byId.get(explicitId);
+  const wsById = explicitId && wsIndex.byId.has(explicitId) ? wsIndex.byId.get(explicitId) : null;
+
+  if (wsBySlug && wsById && wsBySlug !== wsById) {
+    return { ws: wsBySlug, identityConflict: true };
   }
-  if (rec.repo && wsIndex.byRepo.has(String(rec.repo).trim().toLowerCase())) {
-    return wsIndex.byRepo.get(String(rec.repo).trim().toLowerCase());
+  if (wsBySlug) return { ws: wsBySlug, identityConflict: false };
+  if (wsById) return { ws: wsById, identityConflict: false };
+  // Never silently rebind an explicit unknown workspace slug to another workspace via rec.repo.
+  if (slugKey || explicitId) {
+    return { ws: null, identityConflict: false };
   }
-  return null;
+  if (rec.repo) {
+    const repoKey = String(rec.repo).trim().toLowerCase();
+    const owners = wsIndex.byRepoAll?.get(repoKey) || [];
+    if (owners.length === 1) return { ws: owners[0], identityConflict: false };
+    if (owners.length > 1) return { ws: owners[0], identityConflict: false };
+  }
+  return { ws: null, identityConflict: false };
+}
+
+/**
+ * Verify repository ownership and fail-closed effective autonomy against the workspace manifest index.
+ * Blocks untrusted records from targeting restricted (`CREATE_SUGGESTIONS`), foreign-workspace,
+ * or unregistered repositories under a permissive `CREATE_ASSETS` workspace.
+ */
+function resolveRepoOwnershipAndAutonomy({
+  rawRepo,
+  ws,
+  wsIndex,
+  identityConflict = false,
+  extraAutonomyValues = [],
+}) {
+  const explicitRepo = rawRepo !== undefined && rawRepo !== null ? String(rawRepo).trim() : "";
+  const wsOwnedList = ws ? (ws.manifestRepos?.length > 0 ? ws.manifestRepos : ws.repos || []) : [];
+  const wsOwnedSet = new Set(wsOwnedList.map((r) => String(r).trim().toLowerCase()));
+  const resolvedRepo = explicitRepo || wsOwnedList[0] || ws?.slug || "unassigned";
+  const repoKey = resolvedRepo.toLowerCase();
+  const repoOwners = wsIndex.byRepoAll?.get(repoKey) || [];
+
+  const reasons = [];
+  let forceSuggestions = false;
+
+  if (identityConflict) {
+    reasons.push("workspace_identity_conflict");
+    forceSuggestions = true;
+  }
+  if (!ws) {
+    reasons.push("unregistered_workspace");
+    forceSuggestions = true;
+  }
+
+  if (repoOwners.length === 0) {
+    if (explicitRepo || wsOwnedList.length === 0) {
+      reasons.push("unregistered_repo");
+      forceSuggestions = true;
+    }
+  } else if (ws && !wsOwnedSet.has(repoKey)) {
+    reasons.push("repo_outside_workspace_ownership");
+    forceSuggestions = true;
+  }
+
+  const ownerAutonomies = repoOwners.map((o) => o.autonomy);
+  const autonomy = forceSuggestions
+    ? "CREATE_SUGGESTIONS"
+    : normalizeAutonomyLevel(ws?.autonomy, ...ownerAutonomies, ...extraAutonomyValues);
+
+  return {
+    repo: resolvedRepo,
+    autonomy,
+    ownershipReasons: reasons,
+  };
 }
 
 /**
@@ -950,16 +1029,18 @@ export async function runStitchIntake({
     const rec = raw?.data && typeof raw.data === "object" && !Array.isArray(raw.data) ? raw.data : raw;
     if (!rec || typeof rec !== "object") continue;
 
-    const ws = resolveWorkspaceForRecord(rec, wsIndex);
-    const isUnregisteredWorkspace = !ws;
+    const { ws, identityConflict } = resolveWorkspaceForRecord(rec, wsIndex);
     const workspaceSlug = ws?.slug || String(rec.workspaceSlug || rec.workspace || rec.slug || "unassigned").trim();
     if (filterSlugs && !filterSlugs.has(workspaceSlug.toLowerCase())) continue;
 
-    // Fail closed on unregistered workspaces: never allow untrusted records to self-declare CREATE_ASSETS.
-    const autonomy = isUnregisteredWorkspace
-      ? "CREATE_SUGGESTIONS"
-      : normalizeAutonomyLevel(ws.autonomy, rec.autonomyLevel, rec.autonomy);
-    const repo = String(rec.repo || ws?.repos?.[0] || workspaceSlug).trim();
+    // Fail closed on unregistered workspaces, identity conflicts, unregistered repos, and foreign-workspace repos.
+    const { repo, autonomy, ownershipReasons } = resolveRepoOwnershipAndAutonomy({
+      rawRepo: rec.repo,
+      ws,
+      wsIndex,
+      identityConflict,
+      extraAutonomyValues: [rec.autonomyLevel, rec.autonomy],
+    });
     const candidateId = String(rec.id || rec.insightId || rec.insight_id || rec.receiptId || sourceFile.replace(/\.json$/i, "")).trim();
     const title = String(rec.title || candidateId).trim();
     const description = String(rec.description || rec.summary || rec.rationale || "").trim();
@@ -984,8 +1065,7 @@ export async function runStitchIntake({
     const verifyCmd = rawVerifyCmd || inferredVerifyCmd;
 
     const protectedHits = touchesProtectedPaths(ownedGlobs);
-    const approvalReasons = [];
-    if (isUnregisteredWorkspace) approvalReasons.push("unregistered_workspace");
+    const approvalReasons = [...ownershipReasons];
     if (autonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
     if (protectedHits.length > 0) approvalReasons.push("touches_protected_files");
     if (invalidGlobs.length > 0) approvalReasons.push("invalid_glob_sanitized");
@@ -1104,15 +1184,19 @@ export async function runStitchIntake({
         explicitGlobs.length > 0 ? explicitGlobs : textHints,
         fallbackGlob,
       );
-      const itemRepo = String(item.repo || repo).trim();
-      const itemAutonomy = normalizeAutonomyLevel(ws.autonomy, item.autonomyLevel, item.autonomy);
+      const { repo: itemRepo, autonomy: itemAutonomy, ownershipReasons } = resolveRepoOwnershipAndAutonomy({
+        rawRepo: item.repo,
+        ws,
+        wsIndex,
+        extraAutonomyValues: [item.autonomyLevel, item.autonomy],
+      });
       const inferredVerifyCmd = inferVerifyCmdForWorkspace(ws.slug, itemRepo);
       const rawVerifyCmd = item.verifyCmd !== undefined && item.verifyCmd !== null ? String(item.verifyCmd).trim() : "";
       const hasCustomVerifyCmd = Boolean(rawVerifyCmd && rawVerifyCmd !== inferredVerifyCmd);
       const verifyCmd = rawVerifyCmd || inferredVerifyCmd;
 
       const protectedHits = touchesProtectedPaths(ownedGlobs);
-      const approvalReasons = [];
+      const approvalReasons = [...ownershipReasons];
       if (itemAutonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
       if (protectedHits.length > 0) approvalReasons.push("touches_protected_files");
       if (invalidGlobs.length > 0) approvalReasons.push("invalid_glob_sanitized");
@@ -1160,14 +1244,20 @@ export async function runStitchIntake({
           pr.files || extractFileHintsFromText(title),
           fallbackGlob,
         );
-        const approvalReasons = ["pr_harvest_requires_review"];
-        if (ws.autonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
+        const { repo: prRepo, autonomy: prAutonomy, ownershipReasons: prOwnershipReasons } =
+          resolveRepoOwnershipAndAutonomy({
+            rawRepo: pr.repo,
+            ws,
+            wsIndex,
+          });
+        const approvalReasons = ["pr_harvest_requires_review", ...prOwnershipReasons];
+        if (prAutonomy !== "CREATE_ASSETS") approvalReasons.push("workspace_autonomy_create_suggestions");
         pushCandidate({
           candidateId,
           workspaceSlug: ws.slug,
           workspaceId: ws.workspaceId,
-          repo: pr.repo || repo,
-          autonomy: ws.autonomy,
+          repo: prRepo,
+          autonomy: prAutonomy,
           title,
           description: `Open Stitch PR #${pr.number} (${pr.url || pr.branch || ""})`,
           state: "ACTIVE",
@@ -1181,7 +1271,7 @@ export async function runStitchIntake({
           protectedHits: touchesProtectedPaths(ownedGlobs),
           complexity: "standard",
           offload: "auto",
-          verifyCmd: inferVerifyCmdForWorkspace(ws.slug, pr.repo || repo),
+          verifyCmd: inferVerifyCmdForWorkspace(ws.slug, prRepo),
           brief: `Inspect and verify Stitch PR #${pr.number}: ${title}`,
           preBanlistHits: pr.banlist_hits || [],
           requiresHumanApproval: true,
@@ -1369,13 +1459,16 @@ export async function runStitchIntake({
       ? [...priorResume.completedLaneIds]
       : [];
   const completedSet = new Set(completedLaneIds);
-  const firstPendingWave = routedWaves.find((w) => w.lanes.some((l) => !completedSet.has(l.id)))?.wave ?? routedWaves.length;
+  const lowestUncompletedWave =
+    routedWaves.find((w) => w.lanes.some((l) => !completedSet.has(l.id)))?.wave ?? routedWaves.length;
 
-  // 8. Build 1-click approval manifest cleanly separating auto-executable safe lanes in firstPendingWave
-  //    from human-approval-gated actions, excluding already-completed lanes on resume.
+  // 8. Build 1-click approval manifest using per-lane dependency readiness & pairwise per-repo
+  //    overlap checks (never stalling ready Wave 1+ lanes behind unrelated/gated Wave 0 lanes),
+  //    excluding already-completed lanes on resume.
   const autoExecutableLanes = [];
   const approvalGatedActions = [];
   const activeExecutableRawLanes = [];
+  const activeGlobsByRepo = new Map(); // lowerRepo -> Array<{ laneId, ownedGlobs }>
 
   for (const w of routedWaves) {
     for (const lane of w.lanes) {
@@ -1386,14 +1479,26 @@ export async function runStitchIntake({
         lane.baseRequiresHumanApproval !== undefined ? Boolean(lane.baseRequiresHumanApproval) : Boolean(lane.requiresHumanApproval);
       const baseReasons = Array.isArray(lane.baseApprovalReasons) ? [...lane.baseApprovalReasons] : [...(lane.approvalReasons || [])];
 
+      const laneRepoKey = String(lane.repo || lane.workspaceSlug || "unknown").trim().toLowerCase();
+      const activeInRepo = activeGlobsByRepo.get(laneRepoKey) || [];
+      const activeOverlapIds = [];
+      for (const act of activeInRepo) {
+        const overlaps = act.ownedGlobs.some((ga) => lane.ownedGlobs.some((gb) => globOverlaps(ga, gb)));
+        if (overlaps && !activeOverlapIds.includes(act.laneId)) {
+          activeOverlapIds.push(act.laneId);
+        }
+      }
+
       const isAutoSafe =
-        w.wave === firstPendingWave &&
         unmetDeps.length === 0 &&
+        activeOverlapIds.length === 0 &&
         lane.autonomy === "CREATE_ASSETS" &&
         !baseRequiresHumanApproval &&
         lane.protectedHits.length === 0;
 
       if (isAutoSafe) {
+        if (!activeGlobsByRepo.has(laneRepoKey)) activeGlobsByRepo.set(laneRepoKey, []);
+        activeGlobsByRepo.get(laneRepoKey).push({ laneId: lane.id, ownedGlobs: lane.ownedGlobs });
         activeExecutableRawLanes.push(lane);
         autoExecutableLanes.push({
           laneId: lane.id,
@@ -1414,15 +1519,19 @@ export async function runStitchIntake({
         });
       } else {
         const reasons = [...baseReasons];
-        if (w.wave > firstPendingWave && !reasons.includes(`serialized_overlap_wave_${w.wave}`)) {
+        const isSerializedBlocked = unmetDeps.length > 0 || activeOverlapIds.length > 0;
+        if (isSerializedBlocked && w.wave > 0 && !reasons.includes(`serialized_overlap_wave_${w.wave}`)) {
           reasons.push(`serialized_overlap_wave_${w.wave}`);
         }
         if (unmetDeps.length > 0 && !reasons.includes("unmet_wave_dependencies")) {
           reasons.push("unmet_wave_dependencies");
         }
+        if (activeOverlapIds.length > 0 && !reasons.includes("active_batch_overlap")) {
+          reasons.push("active_batch_overlap");
+        }
         approvalGatedActions.push({
           actionId: `lane:${lane.id}`,
-          kind: w.wave > firstPendingWave ? "serialized_lane" : "gated_lane",
+          kind: isSerializedBlocked ? "serialized_lane" : "gated_lane",
           laneId: lane.id,
           candidateId: lane.candidateId,
           workspaceSlug: lane.workspaceSlug,
@@ -1433,6 +1542,7 @@ export async function runStitchIntake({
           autonomy: lane.autonomy,
           wave: w.wave,
           dependsOn: lane.dependsOn,
+          ...(activeOverlapIds.length > 0 ? { activeOverlapIds } : {}),
           ownedGlobs: lane.ownedGlobs,
           verifyCmd: lane.verifyCmd,
           executionClass: "approval_gated",
@@ -1442,6 +1552,11 @@ export async function runStitchIntake({
       }
     }
   }
+
+  const firstPendingWave =
+    activeExecutableRawLanes.length > 0
+      ? Math.min(...activeExecutableRawLanes.map((l) => l.wave))
+      : lowestUncompletedWave;
 
   for (const blocked of scheduled.contractBlocked) {
     approvalGatedActions.push({

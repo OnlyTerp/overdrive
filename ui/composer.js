@@ -112,6 +112,13 @@ function cloneLane(l = {}) {
     complexity: COMPLEXITIES.includes(l.complexity) ? l.complexity : "standard",
     offload: OFFLOADS.includes(l.offload) ? l.offload : "auto",
     ownedGlobs: Array.isArray(l.ownedGlobs) ? l.ownedGlobs.map(String) : splitList(l.ownedGlobs),
+    ownedRegions: Array.isArray(l.ownedRegions)
+      ? l.ownedRegions.map((r) => (r && typeof r === "object" ? { ...r } : r))
+      : [],
+    ignoreUntrackedGlobs: Array.isArray(l.ignoreUntrackedGlobs) ? l.ignoreUntrackedGlobs.map(String) : [],
+    readOnlyMounts: Array.isArray(l.readOnlyMounts)
+      ? l.readOnlyMounts.map((m) => (m && typeof m === "object" ? { ...m } : m))
+      : [],
     verifyCmd: String(l.verifyCmd || ""),
     ratchet: cleanRatchet,
     ratchetText,
@@ -119,12 +126,16 @@ function cloneLane(l = {}) {
 }
 
 function cloneGate(g = {}, idx = 0) {
+  const cleanRatchet = g.ratchet && typeof g.ratchet === "object" ? toPublicRatchetSpec(g.ratchet) : null;
+  const ratchetText = typeof g.ratchetText === "string" ? g.ratchetText : cleanRatchet ? JSON.stringify(cleanRatchet) : "";
   return {
     id: String(g.id || `g${idx + 1}`),
     title: String(g.title || ""),
     cmd: String(g.cmd || ""),
     offload: OFFLOADS.includes(g.offload) ? g.offload : "auto",
     required: g.required !== false,
+    ratchet: cleanRatchet,
+    ratchetText,
   };
 }
 
@@ -357,12 +368,14 @@ export function createComposer({ container, store = null, api = null, onCreated 
           if (ratchetEl.value.trim()) {
             try {
               const parsed = JSON.parse(ratchetEl.value);
-              if (parsed && typeof parsed === "object" && Array.isArray(parsed.metrics)) existing = parsed;
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
             } catch {}
           }
+          const priorMetrics = Array.isArray(existing?.metrics) ? existing.metrics : [];
           const entry = { name, direction: dir, op: dir === "lower" ? "<=" : ">=", baseline, maxRegression: 0 };
-          const metrics = existing ? existing.metrics.filter((m) => m?.name !== name).concat(entry) : [entry];
-          const nextSpec = { ...(existing || {}), metrics };
+          const metrics = priorMetrics.filter((m) => m?.name !== name).concat(entry);
+          const mergedSpec = { ...(existing || {}), metrics };
+          const nextSpec = existing?.holdoutConfigured ? toPublicRatchetSpec(mergedSpec) : mergedSpec;
           const nextJson = JSON.stringify(nextSpec);
           ratchetEl.value = nextJson;
           draft.lanes[index].ratchetText = nextJson;
@@ -422,7 +435,27 @@ export function createComposer({ container, store = null, api = null, onCreated 
       },
       "Remove",
     );
-    return h(
+    const ratchetEl = textarea(
+      gate.ratchetText || "",
+      {
+        className: C.mono,
+        rows: "2",
+        placeholder: '{"metrics":[{"name":"score","baseline":95,"op":">=","maxRegression":0}]}',
+        "aria-label": `Check ${index + 1} metric ratchet JSON`,
+        "data-field": "gateRatchetJson",
+      },
+      (v) => {
+        draft.gates[index].ratchetText = v;
+        validate();
+      },
+    );
+    const ratchetDetails = h(
+      "details",
+      { className: "od-comp-ratchet od-comp-wide", open: Boolean(gate.ratchetText) },
+      h("summary", null, "Optional: Gate Metric Ratchet"),
+      h("div", { className: "od-comp-ratchet-body" }, field("Gate ratchet spec (JSON)", ratchetEl)),
+    );
+    const row = h(
       "div",
       { className: "od-comp-gate", "data-gate-index": String(index) },
       idEl,
@@ -430,7 +463,9 @@ export function createComposer({ container, store = null, api = null, onCreated 
       offEl,
       rmBtn,
       field("Check command", cmdEl, "od-comp-wide"),
+      ratchetDetails,
     );
+    return { row, ratchetEl };
   }
 
   function render() {
@@ -532,7 +567,8 @@ export function createComposer({ container, store = null, api = null, onCreated 
       "+ Add teammate",
     );
 
-    const gatesNodes = draft.gates.map((g, i) => gateRow(g, i));
+    const gates = draft.gates.map((g, i) => gateRow(g, i));
+    const gatesNodes = gates.map((g) => g.row);
     const addGate = h(
       "button",
       {
@@ -612,7 +648,7 @@ export function createComposer({ container, store = null, api = null, onCreated 
     );
     dialog.appendChild(h("div", { className: "od-comp-foot" }, status, cancelBtn, submitBtn));
 
-    refs = { title: titleEl, goal: goalEl, repo: repoEl, harness: harnessEl, routingNotice, contracts: contractsEl, lanes, issues, banner, status, submit: submitBtn };
+    refs = { title: titleEl, goal: goalEl, repo: repoEl, harness: harnessEl, routingNotice, contracts: contractsEl, lanes, gates, issues, banner, status, submit: submitBtn };
     validate();
   }
 
@@ -620,10 +656,13 @@ export function createComposer({ container, store = null, api = null, onCreated 
     return {
       sharedContracts: draft.sharedContracts.map((path) => ({ path })),
       lanes: draft.lanes.map((l) => {
-        const { ratchetText: _rt, ratchet, ...rest } = l;
+        const { ratchetText: _rt, ratchet, ownedRegions, ignoreUntrackedGlobs, readOnlyMounts, ...rest } = l;
         return {
           ...rest,
           ownedGlobs: [...l.ownedGlobs],
+          ...(Array.isArray(ownedRegions) && ownedRegions.length ? { ownedRegions } : {}),
+          ...(Array.isArray(ignoreUntrackedGlobs) && ignoreUntrackedGlobs.length ? { ignoreUntrackedGlobs } : {}),
+          ...(Array.isArray(readOnlyMounts) && readOnlyMounts.length ? { readOnlyMounts } : {}),
           ...(ratchet && typeof ratchet === "object" ? { ratchet: toPublicRatchetSpec(ratchet) } : {}),
         };
       }),
@@ -633,6 +672,7 @@ export function createComposer({ container, store = null, api = null, onCreated 
         cmd: String(g.cmd || "").trim(),
         offload: OFFLOADS.includes(g.offload) ? g.offload : "auto",
         required: g.required !== false,
+        ...(g.ratchet && typeof g.ratchet === "object" ? { ratchet: toPublicRatchetSpec(g.ratchet) } : {}),
       })),
     };
   }
@@ -640,6 +680,7 @@ export function createComposer({ container, store = null, api = null, onCreated 
   function validate() {
     const ratchetErrors = [];
     const badRatchetIdx = new Set();
+    const badGateRatchetIdx = new Set();
     draft.lanes.forEach((lane, idx) => {
       const raw = String(lane.ratchetText || "").trim();
       if (!raw) {
@@ -660,6 +701,28 @@ export function createComposer({ container, store = null, api = null, onCreated 
         lane.ratchet = null;
         badRatchetIdx.add(idx);
         ratchetErrors.push(`Teammate "${laneDisplayName(lane.id || `lane-${idx + 1}`)}" ratchet JSON invalid: ${e.message}`);
+      }
+    });
+    draft.gates.forEach((gate, idx) => {
+      const raw = String(gate.ratchetText || "").trim();
+      if (!raw) {
+        gate.ratchet = null;
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        const rCheck = validateRatchetSpec(parsed, { allowHoldout: false });
+        if (!rCheck.ok) {
+          gate.ratchet = null;
+          badGateRatchetIdx.add(idx);
+          ratchetErrors.push(`Release check "${gate.id || `g${idx + 1}`}" ratchet: ${rCheck.error}`);
+        } else {
+          gate.ratchet = toPublicRatchetSpec(parsed);
+        }
+      } catch (e) {
+        gate.ratchet = null;
+        badGateRatchetIdx.add(idx);
+        ratchetErrors.push(`Release check "${gate.id || `g${idx + 1}`}" ratchet JSON invalid: ${e.message}`);
       }
     });
 
@@ -703,6 +766,13 @@ export function createComposer({ container, store = null, api = null, onCreated 
         const idBad = check.errors.some((e) => e.includes(`"${id}"`) && /lane id/i.test(e));
         r.idEl.classList.toggle("is-collision", idBad);
         r.row.setAttribute("aria-invalid", hot || idBad || badRatchetIdx.has(i) ? "true" : "false");
+      });
+      draft.gates.forEach((_gate, i) => {
+        const gRef = refs.gates?.[i];
+        if (!gRef) return;
+        const gBad = badGateRatchetIdx.has(i);
+        gRef.ratchetEl?.classList?.toggle?.("is-collision", gBad);
+        gRef.row?.setAttribute?.("aria-invalid", gBad ? "true" : "false");
       });
       refs.contracts.classList.toggle("is-collision", contractHot);
       refs.title.classList.toggle("is-collision", !draft.title.trim());
@@ -796,6 +866,7 @@ export function createComposer({ container, store = null, api = null, onCreated 
           sharedContracts: body.sharedContracts,
           lanes: body.lanes,
           gates: body.gates,
+          preservePrivateHoldouts: true,
         };
         res =
           api && typeof api.planMission === "function"
